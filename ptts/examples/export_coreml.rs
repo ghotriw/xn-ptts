@@ -67,12 +67,32 @@ struct Args {
     /// For a speech-to-speech checkpoint: input frames the cache keeps in view after the voice.
     #[arg(long, default_value_t = ptts::s2s::DEFAULT_CONTEXT)]
     context: usize,
+    /// Add the text-attention row word timestamps read to each Core ML decode-step result, from
+    /// the head the checkpoint's `alignment` names (or its published one), and write that head
+    /// and its shift to `bundle.json`.
+    #[arg(long)]
+    alignment: bool,
+    /// With `--alignment`: the head to read instead, such as `L6H0`. Fixed in the graph.
+    #[arg(long, requires = "alignment")]
+    alignment_head: Option<ptts::alignment::AlignmentHead>,
+    /// With `--alignment`: seconds added to every word timestamp instead of the checkpoint's
+    /// shift (zero when `--alignment-head` is given without it).
+    #[arg(long, requires = "alignment", allow_hyphen_values = true)]
+    alignment_shift: Option<f64>,
 }
 
 fn write(out: &Path, name: &str, built: fl::Built) -> Result<()> {
     let (model, blob) = built;
     write_mlpackage_with_weights(&out.join(format!("{name}.mlpackage")), &model, blob)
-        .with_context(|| format!("writing {name}"))
+        .with_context(|| format!("writing {name}"))?;
+    // The runtime reuses a sibling compiled graph solely by path. Its output
+    // signature and weights may have changed even when the package name hasn't.
+    let compiled = out.join(format!("{name}.mlmodelc"));
+    match std::fs::remove_dir_all(&compiled) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("invalidating {}", compiled.display())),
+    }
 }
 
 fn main() -> Result<()> {
@@ -256,9 +276,43 @@ fn main() -> Result<()> {
     };
     tracing::info!(?dims, vlen, max_frames, ctx, s2s, "building graphs");
     let bad = |e: String| anyhow::anyhow!(e);
+    let alignment = match (args.alignment, args.alignment_head) {
+        (false, _) => None,
+        (true, Some(head)) => Some(ptts::alignment::AlignmentConfig {
+            layer: head.layer,
+            head: head.head,
+            shift_s: args.alignment_shift.unwrap_or(0.0),
+        }),
+        (true, None) => {
+            let mut known = ck.alignment().context(
+                "no alignment head is known for this checkpoint: its config.json has no \
+                 `alignment`; give one with --alignment-head",
+            )?;
+            known.shift_s = args.alignment_shift.unwrap_or(known.shift_s);
+            Some(known)
+        }
+    };
+    let graph_head = alignment.map(|a| (a.layer, a.head));
     let flow_lm = match s2s {
-        true => fl::build_step(&wt, &dims, ctx, time_norm, gelu(f.gelu), flow),
-        false => fl::build(&wt, &dims, ctx, prefill_len, time_norm, gelu(f.gelu), flow),
+        true => fl::build_step_with_alignment(
+            &wt,
+            &dims,
+            ctx,
+            time_norm,
+            gelu(f.gelu),
+            flow,
+            graph_head,
+        ),
+        false => fl::build_with_alignment(
+            &wt,
+            &dims,
+            ctx,
+            prefill_len,
+            time_norm,
+            gelu(f.gelu),
+            flow,
+            graph_head,
+        ),
     };
     write(&args.out, &fl::package_name(ctx), flow_lm.map_err(bad)?)?;
     write(
@@ -343,6 +397,7 @@ fn main() -> Result<()> {
         "mimi_window": window,
         "eos_threshold": cfg.eos_threshold,
         "temperature": args.temperature,
+        "alignment": alignment,
         "dims": {
             "d": dims.d, "heads": dims.heads, "attn": dims.attn, "kv_heads": dims.kv_heads,
             "layers": dims.layers, "ff": dims.ff, "ldim": dims.ldim, "z": dims.z,
@@ -379,5 +434,23 @@ fn list_files(root: &Path, dir: &Path, out: &mut Vec<serde_json::Value>) -> Resu
             }));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn replacing_a_package_invalidates_only_its_compiled_graph() -> Result<()> {
+    let out = std::env::temp_dir().join(format!("ptts-export-test-{}", std::process::id()));
+    std::fs::create_dir(&out)?;
+    let compiled = out.join("flow.mlmodelc");
+    let unrelated = out.join("other.mlmodelc");
+    write(&out, "flow", Default::default())?;
+    std::fs::create_dir(&compiled)?;
+    std::fs::write(compiled.join("old-graph"), b"cached")?;
+    std::fs::create_dir(&unrelated)?;
+    write(&out, "flow", Default::default())?;
+    assert!(!compiled.exists());
+    assert!(unrelated.exists());
+    assert!(out.join("flow.mlpackage/Manifest.json").is_file());
+    std::fs::remove_dir_all(out)?;
     Ok(())
 }
