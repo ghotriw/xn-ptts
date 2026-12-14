@@ -1178,7 +1178,13 @@ impl<Q: BackendQ> SessionApi for SessionOf<Q> {
             return Err(Error::invalid_argument("nothing to synthesize: no tokens"));
         }
         let frame_budget = plan::frame_budget(tokens.len(), self.frame_rate);
-        let chunk = Chunk { text: String::new(), tokens, frames_after_eos, frame_budget };
+        let chunk = Chunk {
+            text: String::new(),
+            word_sources: Vec::new(),
+            tokens,
+            frames_after_eos,
+            frame_budget,
+        };
         self.stream_chunks(vec![chunk], rng)
     }
 }

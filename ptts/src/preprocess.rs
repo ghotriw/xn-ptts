@@ -878,6 +878,12 @@ pub struct NormalizedText {
 }
 
 impl Normalize {
+    /// Whether word timestamps would name whole runs of text rather than words: Japanese is
+    /// written without spaces, and every character keeps the source of its run.
+    pub(crate) fn words_span_runs(self) -> bool {
+        self.lang == Some(Lang::Ja)
+    }
+
     /// Hand text to the tokenizer as written.
     pub const OFF: Self = Self { lang: None, rules: Rules::NONE };
 

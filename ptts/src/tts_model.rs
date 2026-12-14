@@ -78,6 +78,9 @@ pub struct TTSConfig {
     pub voices: Vec<VoiceConfig>,
     #[serde(default)]
     pub languages: Vec<String>,
+    /// The attention head word timestamps read, and their shift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<crate::alignment::AlignmentConfig>,
     #[serde(default)]
     pub embeddings_ext: Option<Vec<String>>,
     #[serde(default)]

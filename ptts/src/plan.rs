@@ -152,6 +152,9 @@ pub struct Chunk {
     /// The piece of normalized text, before [`crate::tts_model::prepare_text_prompt`]; empty
     /// for a chunk built from tokens alone.
     pub text: String,
+    /// Optional original byte ranges in normalized word order. Character splits
+    /// retain the same range on both sides so callers can reunite the fragments.
+    pub word_sources: Vec<std::ops::Range<usize>>,
     pub tokens: Vec<u32>,
     /// The tail [`EosPolicy`] runs after the model signals the end.
     pub frames_after_eos: usize,
@@ -165,7 +168,7 @@ impl Chunk {
         let (prepared, frames_after_eos) = prepare_text_prompt(&text);
         let tokens = tokenizer.encode(&prepared)?;
         let frame_budget = frame_budget(tokens.len(), frame_rate);
-        Ok(Self { text, tokens, frames_after_eos, frame_budget })
+        Ok(Self { text, word_sources: Vec::new(), tokens, frames_after_eos, frame_budget })
     }
 
     /// The KV-cache length this chunk needs, from [`seq_budget`].
@@ -259,9 +262,20 @@ pub fn fit_with_word_limit(
                 }
             }
         };
-        for half in halves.into_iter().rev() {
-            todo.push(Chunk::new(half, tokenizer, frame_rate)?);
+        let [left, right] = halves;
+        let mut left = Chunk::new(left, tokenizer, frame_rate)?;
+        let mut right = Chunk::new(right, tokenizer, frame_rate)?;
+        if !chunk.word_sources.is_empty() {
+            left.word_sources = chunk.word_sources;
+            right.word_sources = if words.len() == 1 {
+                left.word_sources.clone()
+            } else {
+                let cut = left.text.split_whitespace().count().min(left.word_sources.len());
+                left.word_sources.split_off(cut)
+            };
         }
+        todo.push(right);
+        todo.push(left);
     }
     Ok(fitted)
 }
@@ -525,6 +539,18 @@ mod tests {
         let chunk = Chunk::new("é".repeat(9), &Chars, 12.5).unwrap();
         let fitted = fit(vec![chunk], 4, &Chars, 12.5).unwrap();
         assert_eq!(fitted.iter().map(|c| c.text.as_str()).collect::<String>(), "é".repeat(9));
+    }
+
+    #[test]
+    fn fitting_preserves_sources_across_recursive_character_splits() {
+        let mut chunk = Chunk::new("abcdefghijkl bye".to_string(), &Chars, 12.5).unwrap();
+        chunk.word_sources = vec![0..12, 13..16];
+        let fitted = fit_with_word_limit(vec![chunk], 5, 5, &Chars, 12.5).unwrap();
+        assert_eq!(texts(&fitted), ["abc", "def", "ghi", "jkl", "bye"]);
+        assert_eq!(
+            fitted.into_iter().flat_map(|c| c.word_sources).collect::<Vec<_>>(),
+            [0..12, 0..12, 0..12, 0..12, 13..16]
+        );
     }
 
     #[test]
