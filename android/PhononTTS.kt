@@ -29,11 +29,27 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
 
     // A field rather than a local, so the callback outlives every call that hands it to native code.
     private val onFrame = Lib.FrameFn { pcm, n, _ ->
+        // A word callback cannot stop the speech itself: once one has thrown, stop here, before
+        // the app gets more audio or throws again over the first failure.
+        if (thrown != null) return@FrameFn false
         try {
             onAudio(pcm.getFloatArray(0, n.toInt()))
         } catch (t: Throwable) {
             thrown = t
             false
+        }
+    }
+
+    data class WordTimestamp(val text: String, val start: Double, val end: Double)
+
+    private var onWord: ((WordTimestamp) -> Unit)? = null
+    private val wordCallback = Lib.WordFn { text, start, end, _ ->
+        if (thrown == null) {
+            try {
+                onWord?.invoke(WordTimestamp(text.getString(0, "UTF-8"), start, end))
+            } catch (t: Throwable) {
+                thrown = t
+            }
         }
     }
 
@@ -87,11 +103,32 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
      * has been handed over, with the utterance's timings. What [onAudio] throws, [speak] rethrows.
      * [onAudio] must not call back into this object.
      */
-    fun speak(text: String, onAudio: (FloatArray) -> Boolean): Result {
+    fun speak(text: String, onAudio: (FloatArray) -> Boolean): Result =
+        speakImpl(text, onAudio, null)
+
+    /**
+     * As [speak], also handing [onWord] each original-text word with its interval in seconds, once
+     * its audio has gone to [onAudio]. What [onWord] throws stops the speech and is rethrown.
+     * [onWord] must not call back into this object.
+     */
+    fun speakWithWordTimestamps(
+        text: String, onAudio: (FloatArray) -> Boolean, onWord: (WordTimestamp) -> Unit
+    ): Result = speakImpl(text, onAudio, onWord)
+
+    private fun speakImpl(
+        text: String, onAudio: (FloatArray) -> Boolean, onWord: ((WordTimestamp) -> Unit)?
+    ): Result {
         this.onAudio = onAudio
         thrown = null
         val out = Result()
-        val ok = lib.ptts_speak(open(), text, onFrame, null, out)
+        this.onWord = onWord
+        val ok = try {
+            if (onWord == null) lib.ptts_speak(open(), text, onFrame, null, out)
+            else lib.ptts_speak_with_words(open(), text, onFrame, wordCallback, null, out)
+        } finally {
+            this.onWord = null
+            this.onAudio = { true }
+        }
         thrown?.let {
             thrown = null
             throw it
@@ -125,6 +162,12 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
     private interface Lib : Library {
         fun ptts_new(dir: String, unit: Int, lang: String): Pointer?
         fun ptts_speak(h: Pointer, text: String, cb: FrameFn, user: Pointer?, out: Result): Byte
+        fun ptts_speak_with_words(
+            h: Pointer, text: String, audio: FrameFn, word: WordFn, user: Pointer?, out: Result
+        ): Byte
+        fun interface WordFn : Callback {
+            fun invoke(text: Pointer, start: Double, end: Double, user: Pointer?)
+        }
         fun ptts_voices(h: Pointer): Pointer
         fun ptts_set_voice(h: Pointer, name: String): Byte
         fun ptts_add_voice(h: Pointer, name: String, path: String): Byte

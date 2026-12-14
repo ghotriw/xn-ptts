@@ -110,6 +110,7 @@ writable.
 | `ptts_set_temperature(h, t)` | Sample at temperature `t` from now on. Higher varies more, 0 removes the randomness. |
 | `ptts_set_seed(h, seed)` | Seed the sampling from now on. The seed stays until set again, so the same text gives the same take; another seed gives another. |
 | `ptts_speak(h, text, callback, user, &result)` | Speak `text`, passing the audio to `callback` as it is made. |
+| `ptts_speak_with_words(h, text, audio_cb, word_cb, user, &result)` | Report original-text word intervals in seconds. On Apple, export the bundle with `--alignment`. The CPU backend uses the checkpoint folder, whose `config.json` must have `alignment`: published checkpoints do not carry it yet, so add the line [`ptts/README.md`](../ptts/README.md#which-attention-head) gives for yours. Chunks without EOS have no intervals. |
 | `ptts_last_error(h)` | Why the last call failed. Pass `NULL` after a failed `ptts_new`. |
 | `ptts_free(h)` | Free the model. Nothing else does. |
 
@@ -124,7 +125,7 @@ Every binding follows the same rules:
 - **`lang` is required.** `en`, `fr`, `de`, `es`, `pt`, `ar`, `hi`, `ko`, `pl`, `sv`, `fi`, `no`,
   `it`, `nl` and `ja` normalize numbers and symbols for that language, and `none` reads the text
   as written.
-- **Errors.** `ptts_new` returns `NULL` on failure, and `ptts_speak`, `ptts_set_voice`,
+- **Errors.** `ptts_new` returns `NULL` on failure, and `ptts_speak`, `ptts_speak_with_words`, `ptts_set_voice`,
   `ptts_add_voice`, `ptts_set_language` and `ptts_set_temperature` return `false`. Then `ptts_last_error` says why.
 - **Strings from the library are borrowed.** Those from `ptts_voices`, `ptts_languages` and
   `ptts_last_error` belong to the library: copy them if you keep them. `ptts_add_voice` replaces

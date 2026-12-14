@@ -18,11 +18,15 @@ use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
+/// Receives each aligned word with its start and end in seconds.
+pub(crate) type WordSink<'a> = dyn FnMut(&str, f64, f64) + 'a;
+
 #[cfg(target_vendor = "apple")]
 mod coreml;
 #[cfg(target_vendor = "apple")]
 use coreml::Engine;
-#[cfg(not(target_vendor = "apple"))]
+#[cfg(any(test, not(target_vendor = "apple")))]
+#[cfg_attr(target_vendor = "apple", allow(dead_code))]
 mod cpu;
 #[cfg(not(target_vendor = "apple"))]
 use cpu::Engine;
@@ -56,6 +60,8 @@ pub struct PttsResult {
 /// on Core ML, one or more on the CPU. Return false to stop speaking: generation ends there and
 /// `ptts_speak` returns normally with what was produced.
 pub type PttsFrameFn = extern "C" fn(*const f32, usize, *mut c_void) -> bool;
+/// Called once per aligned word; the UTF-8 text pointer is borrowed for the call.
+pub type PttsWordTimestampFn = extern "C" fn(*const c_char, f64, f64, *mut c_void);
 
 thread_local! {
     /// The last `ptts_new` failure on this thread. Thread-local, so a failure elsewhere cannot
@@ -142,6 +148,45 @@ pub unsafe extern "C" fn ptts_speak(
     let h = unsafe { &mut *h };
     let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().to_string();
     let r = guarded(|| h.engine.speak(&text, &mut |pcm: &[f32]| cb(pcm.as_ptr(), pcm.len(), user)));
+    match r {
+        Ok(r) => {
+            unsafe { *out = r };
+            true
+        }
+        Err(e) => {
+            h.last_error = Some(c_string(&e));
+            false
+        }
+    }
+}
+
+/// Speak and return word timestamps. On Apple, export the bundle with `--alignment`.
+/// Chunks ending before EOS do not produce timestamps.
+///
+/// # Safety
+/// Pointer requirements are the same as [`ptts_speak`]; both callbacks must remain valid for the
+/// duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptts_speak_with_words(
+    h: *mut PttsHandle,
+    text: *const c_char,
+    audio_cb: PttsFrameFn,
+    word_cb: PttsWordTimestampFn,
+    user: *mut c_void,
+    out: *mut PttsResult,
+) -> bool {
+    let h = unsafe { &mut *h };
+    let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().to_string();
+    let r = guarded(|| {
+        h.engine.speak_with_words(
+            &text,
+            &mut |pcm: &[f32]| audio_cb(pcm.as_ptr(), pcm.len(), user),
+            &mut |word: &str, start, end| {
+                let word = c_string(word);
+                word_cb(word.as_ptr(), start, end, user);
+            },
+        )
+    });
     match r {
         Ok(r) => {
             unsafe { *out = r };

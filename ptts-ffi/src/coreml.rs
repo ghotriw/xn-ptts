@@ -4,6 +4,7 @@
 //! `ptts_coreml`'s.
 
 use crate::{PTTS_UNIT_ANE, PTTS_UNIT_CPU, PttsResult};
+use ptts::alignment::TimestampPlan;
 use ptts::plan::{Chunk, FadeIn};
 use ptts::preprocess::Normalize;
 use ptts_coreml::Weights;
@@ -21,6 +22,9 @@ pub struct Engine {
     dir: PathBuf,
     voices: Vec<String>,
     languages: Vec<String>,
+    /// Seconds added to every word timestamp, from `bundle.json`'s `alignment`, which
+    /// `export_coreml --alignment` writes; `None` for a bundle exported without it.
+    alignment_shift: Option<f64>,
 }
 
 fn voice_names(dir: &Path) -> Vec<String> {
@@ -88,7 +92,9 @@ impl Engine {
         let tokenizer =
             ptts::tok::Tok::open(&dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         let normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;
+        let alignment_shift = meta["alignment"]["shift_s"].as_f64();
         Ok(Self {
+            alignment_shift,
             phonon: Phonon::load(dir, cfg, voice)?,
             tokenizer,
             normalize,
@@ -140,18 +146,33 @@ impl Engine {
     /// The chunks every frontend makes, from [`ptts::plan::chunks`], with one addition the graph
     /// forces: it has a fixed number of rows, so a single sentence longer than that is cut by
     /// [`ptts::plan::fit`].
-    fn plan(&self, text: &str) -> Result<Vec<Chunk>, String> {
+    fn plan(
+        &self,
+        text: &str,
+        track_words: bool,
+    ) -> Result<(Vec<Chunk>, Option<TimestampPlan>), String> {
         let max = self.phonon.max_tokens();
         // Sentences are grouped as `Synth` groups them, or at the graph's length when shorter.
         let group = max.min(ptts::tts_model::MAX_TOKENS_PER_CHUNK);
         // A bundle exported with a large `--max-tokens` would otherwise let through pieces
         // longer than the model says in one go.
         let fit_max = max.min(ptts::plan::MAX_FIT_TOKENS);
+        // Timestamps are a by-product: text they cannot be planned for is still spoken.
+        if track_words {
+            match TimestampPlan::new(&self.tokenizer, text, self.normalize, group, max, FRAME_RATE)
+            {
+                Ok((chunks, plan)) => {
+                    let shift = self.alignment_shift.unwrap_or_default();
+                    return Ok((chunks, Some(plan.with_shift(shift))));
+                }
+                Err(e) => tracing::warn!("speaking without word timestamps: {e}"),
+            }
+        }
         let planned = ptts::plan::chunks(&self.tokenizer, text, self.normalize, group, FRAME_RATE)
-            .and_then(|chunks| {
-                ptts::plan::fit_with_word_limit(chunks, fit_max, max, &self.tokenizer, FRAME_RATE)
-            })
             .map_err(|e| e.to_string())?;
+        let planned =
+            ptts::plan::fit_with_word_limit(planned, fit_max, max, &self.tokenizer, FRAME_RATE)
+                .map_err(|e| e.to_string())?;
         let mut chunks = Vec::new();
         for chunk in planned.into_iter().filter(|c| !c.tokens.is_empty()) {
             // Only a single character that is too long is left uncut.
@@ -163,7 +184,7 @@ impl Engine {
             }
             chunks.push(chunk);
         }
-        Ok(chunks)
+        Ok((chunks, None))
     }
 
     pub fn speak(
@@ -171,28 +192,88 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<PttsResult, String> {
+        self.speak_impl(text, sink, None)
+    }
+
+    /// Speak and emit original-text word spans with their audio times. The bundle must have
+    /// been exported with `--alignment`.
+    pub fn speak_with_words(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        word_sink: &mut dyn FnMut(&str, f64, f64),
+    ) -> Result<PttsResult, String> {
+        if !self.phonon.has_alignment_output() || self.alignment_shift.is_none() {
+            return Err(
+                "this bundle has no alignment head and shift; export it with --alignment".into()
+            );
+        }
+        self.speak_impl(text, sink, Some(word_sink))
+    }
+
+    fn speak_impl(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        mut word_sink: Option<&mut crate::WordSink<'_>>,
+    ) -> Result<PttsResult, String> {
         let start = std::time::Instant::now();
-        let chunks = self.plan(text)?;
+        let (chunks, mut plan) = self.plan(text, word_sink.is_some())?;
+        let track_words = plan.is_some();
         let (mut frames, mut samples, mut ttfa) = (0, 0, None);
         let mut pcm_buf = Vec::new();
+        // What has been heard so far, for moving word boundaries out of pauses.
+        let mut envelope = ptts::alignment::SpeechEnvelope::new(SAMPLE_RATE as u32);
         for chunk in chunks {
             let (tokens, budget) = (&chunk.tokens, chunk.frame_budget);
+            let mut rows: Vec<Vec<f32>> = Vec::new();
+            let sample_offset = samples;
             // Mimi starts each chunk from a blank state; the fade hides the burst that makes.
             let mut fade = FadeIn::new(SAMPLE_RATE);
-            let t = self.phonon.generate(
+            let mut capture = |_frame: usize, range: std::ops::Range<usize>, all_probs: &[f32]| {
+                let row: Vec<f32> = (range.start..range.end)
+                    .map(|i| all_probs.get(i).copied().unwrap_or(0.0))
+                    .collect();
+                rows.push(row);
+            };
+            let t = self.phonon.generate_with_alignment(
                 tokens,
                 chunk.frames_after_eos,
                 budget,
+                // Not for text spoken without them: there is nothing to read the rows for.
+                if plan.is_some() { Some(&mut capture) } else { None },
                 &mut |pcm: &[f32]| {
                     // Core ML has been seen to hand back a stray non-finite sample; silence it
                     // rather than send it to the speaker.
                     pcm_buf.clear();
                     pcm_buf.extend(pcm.iter().map(|v| if v.is_finite() { *v } else { 0.0 }));
                     fade.apply(&mut pcm_buf);
+                    if track_words {
+                        envelope.push(&pcm_buf);
+                    }
                     sink(&pcm_buf)
                 },
             )?;
             ttfa.get_or_insert(start.elapsed() - t.total + t.ttfa);
+            if !t.stopped
+                && let (Some(callback), Some(p)) = (word_sink.as_deref_mut(), plan.as_mut())
+            {
+                rows.truncate(t.frames);
+                match p.finish_chunk(&rows, sample_offset as f64 / SAMPLE_RATE as f64, t.saw_eos) {
+                    Ok(mut words) => {
+                        // Already shifted by the plan; now onto the audio, as `Synth` does.
+                        envelope.snap(&mut words);
+                        for word in words {
+                            callback(&word.word, word.start, word.end);
+                        }
+                    }
+                    // Stop timestamps, never the speech; the words already sent stand.
+                    Err(e) => {
+                        tracing::warn!("word timestamps stopped: {e}");
+                        plan = None;
+                    }
+                }
+            }
             frames += t.frames;
             samples += t.samples;
             if t.stopped {

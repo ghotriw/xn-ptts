@@ -40,6 +40,13 @@ public struct SpeechStats: Sendable {
     }
 }
 
+/// One spoken word and its interval in the synthesized audio, in seconds.
+public struct SpeechWordTimestamp: Sendable, Equatable {
+    public let text: String
+    public let start: Double
+    public let end: Double
+}
+
 public struct PhononError: Error, CustomStringConvertible, Sendable {
     public let description: String
     public init(description: String) { self.description = description }
@@ -190,8 +197,15 @@ public final class Phonon: @unchecked Sendable {
 
     private final class Sink: @unchecked Sendable {
         let onAudio: ([Float]) -> Void
+        let onWord: (@Sendable (SpeechWordTimestamp) -> Void)?
         let stop = Atomic<Bool>(false)
-        init(_ onAudio: @escaping ([Float]) -> Void) { self.onAudio = onAudio }
+        init(
+            _ onAudio: @escaping ([Float]) -> Void,
+            onWord: (@Sendable (SpeechWordTimestamp) -> Void)? = nil
+        ) {
+            self.onAudio = onAudio
+            self.onWord = onWord
+        }
     }
 
     /// Speak `text`, calling `onAudio` with each chunk of samples (80 ms) as soon as it is
@@ -203,7 +217,28 @@ public final class Phonon: @unchecked Sendable {
     public func speak(
         _ text: String, onAudio: @escaping @Sendable ([Float]) -> Void
     ) async throws -> SpeechStats {
-        let sink = Sink(onAudio)
+        try await speakImpl(text, onAudio: onAudio, onWord: nil)
+    }
+
+    #if PTTS_WORD_TIMESTAMPS
+    /// Speak while reporting aligned original-text words and their audio intervals.
+    /// Requires a Core ML bundle exported with `--alignment`.
+    @discardableResult
+    public func speakWithWordTimestamps(
+        _ text: String,
+        onAudio: @escaping @Sendable ([Float]) -> Void,
+        onWord: @escaping @Sendable (SpeechWordTimestamp) -> Void
+    ) async throws -> SpeechStats {
+        try await speakImpl(text, onAudio: onAudio, onWord: onWord)
+    }
+    #endif
+
+    private func speakImpl(
+        _ text: String,
+        onAudio: @escaping @Sendable ([Float]) -> Void,
+        onWord: (@Sendable (SpeechWordTimestamp) -> Void)?
+    ) async throws -> SpeechStats {
+        let sink = Sink(onAudio, onWord: onWord)
         let box = Unmanaged.passRetained(sink)
         defer { box.release() }
         let (h, raw) = (Pointer(p: handle), Pointer(p: UnsafeMutableRawPointer(box.toOpaque())))
@@ -211,13 +246,29 @@ public final class Phonon: @unchecked Sendable {
             try await Self.run(on: queue) {
                 var r = PttsResult()
                 let ok = text.withCString { t in
-                    ptts_speak(h.p, t, { pcm, n, user in
+                    let audioCallback: @convention(c) (
+                        UnsafePointer<Float>?, Int, UnsafeMutableRawPointer?
+                    ) -> Bool = { pcm, n, user in
                         guard let pcm, let user else { return false }
                         let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
                         if sink.stop.load(ordering: .relaxed) { return false }
                         sink.onAudio(Array(UnsafeBufferPointer(start: pcm, count: n)))
                         return true
-                    }, raw.p, &r)
+                    }
+                    #if PTTS_WORD_TIMESTAMPS
+                    if sink.onWord != nil {
+                        return ptts_speak_with_words(
+                            h.p, t, audioCallback, { word, start, end, user in
+                                guard let word, let user else { return }
+                                let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
+                                sink.onWord?(SpeechWordTimestamp(
+                                    text: String(cString: word), start: start, end: end
+                                ))
+                            }, raw.p, &r
+                        )
+                    }
+                    #endif
+                    return ptts_speak(h.p, t, audioCallback, raw.p, &r)
                 }
                 guard ok else { throw Self.lastError(h.p) }
                 return SpeechStats(r)

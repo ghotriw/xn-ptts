@@ -113,6 +113,19 @@ The wrapper turns failures into `IllegalStateException`, and rethrows from `spea
 callback throws. This example loads the model for one sentence only to stay short; an app should
 keep its `PhononTTS` open.
 
+#### Word timestamps
+
+Build `libptts_ffi.so` and copy `PhononTTS.kt` from the same revision. The model folder's `config.json` must have `alignment`: published checkpoints do not carry it yet, so add the line [`ptts/README.md`](../ptts/README.md#which-attention-head) gives for yours, or the call fails before any audio. `speakWithWordTimestamps` streams audio and passes estimated original-text intervals in seconds to `onWord` as the speech goes, each after its audio. Cancelling the audio callback keeps the words already passed and sends no more. A chunk without an end-of-speech signal has no intervals.
+
+```kotlin
+tts.speakWithWordTimestamps("Hello world.", onAudio = { pcm ->
+    play(pcm)
+    true
+}, onWord = { word ->
+    println("${word.text}: ${word.start} to ${word.end}")
+})
+```
+
 #### Speech to text
 
 [`Graphon.kt`](Graphon.kt) wraps the speech-to-text calls the same way: copy it beside

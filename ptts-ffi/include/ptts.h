@@ -26,6 +26,8 @@ typedef struct {
 /// Called with audio as it is decoded, on the thread that called ptts_speak: one frame per call on
 /// Core ML, one or more on the CPU. Return false to stop.
 typedef bool (*PttsFrameFn)(const float *pcm, size_t n, void *user);
+/// Called for each aligned word; `text` is borrowed until the callback returns.
+typedef void (*PttsWordTimestampFn)(const char *text, double start_s, double end_s, void *user);
 
 /// Load a model. On Apple, `dir` is an exported bundle, compiled for this device first if needed
 /// (once per install), and `unit` is PTTS_UNIT_ANE or PTTS_UNIT_CPU. Elsewhere, `dir` is a
@@ -36,6 +38,12 @@ typedef bool (*PttsFrameFn)(const float *pcm, size_t n, void *user);
 /// voice.
 PttsHandle *ptts_new(const char *dir, uint32_t unit, const char *lang);
 bool ptts_speak(PttsHandle *h, const char *text, PttsFrameFn cb, void *user, PttsResult *out);
+/// Speak and emit word timestamps. On Apple, export the Core ML bundle with `--alignment`;
+/// elsewhere the checkpoint's config.json needs `alignment` (see ptts/README.md).
+/// Words arrive during the call, each after its audio; cancelling sends no more of them.
+/// Chunks ending before EOS do not produce timestamps.
+bool ptts_speak_with_words(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
+                           PttsWordTimestampFn word_cb, void *user, PttsResult *out);
 /// NUL-separated voice names, ending in a second NUL. Borrowed.
 const char *ptts_voices(const PttsHandle *h);
 bool ptts_set_voice(PttsHandle *h, const char *name);
