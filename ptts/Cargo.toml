@@ -104,6 +104,10 @@ name = "bench"
 required-features = ["hf"]
 
 [[example]]
+name = "calibrate_alignment"
+required-features = ["hf"]
+
+[[example]]
 name = "quantize"
 
 [[example]]
