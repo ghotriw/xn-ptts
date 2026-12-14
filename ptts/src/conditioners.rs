@@ -183,6 +183,73 @@ fn sin_embedding(position: f32, dim: usize, max_period: f32) -> Result<Vec<f32>>
     Ok(phases.iter().map(|p| p.cos()).chain(phases.iter().map(|p| p.sin())).collect())
 }
 
+/// The `duration_delta` conditioner on the host, for a frontend that keeps the summed
+/// conditions itself and changes the speaking rate between utterances: the Core ML one.
+pub struct DurationDelta {
+    cfg: ContinuousConditionerConfig,
+    /// `output_proj.weight`, `[d, dim]` row by row; `None` when `dim` is the model's width. It
+    /// has no bias, as [`Conditioners`] loads it.
+    weight: Option<Vec<f32>>,
+    /// Every other conditioner summed, `d` wide.
+    base: Vec<f32>,
+}
+
+impl DurationDelta {
+    /// The conditioner's settings, for a checkpoint that has a continuous one of that name.
+    pub fn config_in(config: &TTSConfig) -> Option<ContinuousConditionerConfig> {
+        config.conditioners.iter().find_map(|c| match c {
+            ConditionerConfig::Continuous { name, continuous } if name == "duration_delta" => {
+                Some(continuous.clone())
+            }
+            _ => None,
+        })
+    }
+
+    /// `config` without it: the conditions whose sum is the `base` of [`Self::new`].
+    pub fn without(config: &TTSConfig) -> TTSConfig {
+        let mut config = config.clone();
+        config.conditioners.retain(|c| c.name() != "duration_delta");
+        config
+    }
+
+    pub fn new(
+        cfg: ContinuousConditionerConfig,
+        weight: Option<Vec<f32>>,
+        base: Vec<f32>,
+    ) -> std::result::Result<Self, String> {
+        let (d, dim) = (base.len(), cfg.dim);
+        let fits = match &weight {
+            Some(w) => w.len() == d * dim,
+            None => d == dim,
+        };
+        if !fits {
+            return Err(format!("duration_delta's projection is not {dim} to {d} wide"));
+        }
+        // Checked here so that `conditions` can only fail for its value.
+        sin_embedding(0.0, dim, cfg.max_period).map_err(|e| e.to_string())?;
+        Ok(Self { cfg, weight, base })
+    }
+
+    /// The summed conditions with `duration_delta` at `value`.
+    pub fn conditions(&self, value: f32) -> std::result::Result<Vec<f32>, String> {
+        if !value.is_finite() {
+            return Err(format!("duration_delta must be finite, got {value}"));
+        }
+        let emb = sin_embedding(self.cfg.scale_factor * value, self.cfg.dim, self.cfg.max_period)
+            .map_err(|e| e.to_string())?;
+        let mut out = self.base.clone();
+        match &self.weight {
+            Some(weight) => {
+                for (o, row) in out.iter_mut().zip(weight.chunks(emb.len())) {
+                    *o += row.iter().zip(&emb).map(|(w, e)| w * e).sum::<f32>();
+                }
+            }
+            None => out.iter_mut().zip(&emb).for_each(|(o, e)| *o += e),
+        }
+        Ok(out)
+    }
+}
+
 pub struct LUTConditioner<T: WithDTypeF, B: Backend> {
     pub tokenizer: Option<Box<dyn Tokenizer + Send + Sync>>,
     embed: Tensor<T, B>,
@@ -291,6 +358,65 @@ mod tests {
         for (a, b) in emb.iter().zip(expected) {
             assert!((a - b).abs() < 1e-6, "{emb:?}");
         }
+    }
+
+    /// A `num_speakers` table and a `duration_delta` conditioner 4 wide, on a model 3 wide.
+    #[test]
+    fn duration_delta_on_the_host_matches_the_summed_conditions() {
+        use safetensors::tensor::{Dtype, TensorView};
+        let prefix = "flow_lm.condition_provider.conditioners";
+        let le = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+        // Arbitrary, with no symmetry a transposed product would survive.
+        let table: Vec<f32> = (0..9).map(|i| 0.1 * i as f32).collect();
+        let weight: Vec<f32> = (0..12).map(|i| 0.07 * i as f32 - 0.3).collect();
+        let tensors = [
+            ("num_speakers.embed.weight", vec![3, 3], le(&table)),
+            ("duration_delta.output_proj.weight", vec![3, 4], le(&weight)),
+        ]
+        .map(|(n, shape, bytes)| (format!("{prefix}.{n}"), shape, bytes));
+        let views: Vec<_> = tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), TensorView::new(Dtype::F32, s.clone(), b).unwrap()))
+            .collect();
+        let path = std::env::temp_dir().join(format!("ptts-duration-{}", std::process::id()));
+        safetensors::serialize_to_file(views, None, &path).unwrap();
+        let vb = xn::nn::VB::load(&[&path], xn::CpuDevice).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut json: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/config.json")).unwrap();
+        json["flow_lm"]["d_model"] = 3.into();
+        let continuous =
+            serde_json::json!({"scale_factor": 1000.0, "dim": 4, "max_period": 10000.0});
+        json["conditioners"] = serde_json::json!([
+            {"type": "lut", "name": "num_speakers",
+             "lut": {"n_bins": 2, "dim": 3, "tokenizer": "noop", "possible_values": ["0", "1"]}},
+            {"type": "continuous", "name": "duration_delta", "continuous": continuous},
+        ]);
+        json["fuser"] = serde_json::json!({"sum": ["num_speakers", "duration_delta"]});
+        let cfg: TTSConfig = serde_json::from_value(json).unwrap();
+        let vb = vb.root().pp(prefix);
+        let loaded = |cfg: &TTSConfig, values: &[(&str, &str)]| -> Vec<f32> {
+            let values = values.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            load_summed_conditions::<f32, _>(&vb, cfg, &values).unwrap().unwrap().to_vec().unwrap()
+        };
+        let others = DurationDelta::without(&cfg);
+        let host = DurationDelta::new(
+            DurationDelta::config_in(&cfg).unwrap(),
+            Some(weight.clone()),
+            loaded(&others, &[]),
+        )
+        .unwrap();
+        for delta in [-0.3f32, 0.0, 0.2] {
+            let want = loaded(&cfg, &[("duration_delta", &delta.to_string())]);
+            let got = host.conditions(delta).unwrap();
+            assert_eq!(got.len(), want.len());
+            for (a, b) in got.iter().zip(&want) {
+                assert!((a - b).abs() < 1e-5, "{delta}: {got:?} {want:?}");
+            }
+        }
+        assert!(host.conditions(f32::NAN).is_err());
+        assert!(host.conditions(f32::INFINITY).is_err());
     }
 
     #[test]

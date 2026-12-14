@@ -356,11 +356,51 @@ fn main() -> Result<()> {
         let (shape, data) = get(n)?;
         host.push((n, shape.to_vec(), data.iter().flat_map(|v| v.to_le_bytes()).collect()));
     }
-    host.push((
-        "flow_lm.conditions",
-        vec![dims.d],
-        conditions(&defaults)?.iter().flat_map(|v| v.to_le_bytes()).collect(),
-    ));
+    let exported = conditions(&defaults)?;
+    let le = |v: &[f32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    host.push(("flow_lm.conditions", vec![dims.d], le(&exported)));
+    // What it takes to change `duration_delta` on the device, for the frames' conditions alone:
+    // a baked-in voice carries its own vector, which is left as it is.
+    let mut duration_delta = None;
+    if let Some(dd) = ptts::DurationDelta::config_in(cfg)
+        && cfg.voices.is_empty()
+    {
+        let value: f32 = match defaults.get("duration_delta") {
+            Some(value) => value.parse().context("duration_delta is not a number")?,
+            None => 0.0,
+        };
+        let mut others = defaults.clone();
+        others.remove("duration_delta");
+        let others_cfg = ptts::DurationDelta::without(cfg);
+        let base = match ptts::loader::load_conditions::<f32, _>(&vb, &others_cfg, &others)? {
+            Some(sum) => sum.to_vec()?,
+            None => vec![0f32; dims.d],
+        };
+        let name = "flow_lm.condition_provider.conditioners.duration_delta.output_proj.weight";
+        let weight = match wt.get(name) {
+            Ok((shape, data)) => {
+                anyhow::ensure!(shape == [dims.d, dd.dim], "{name} is {shape:?}");
+                Some(data.to_vec())
+            }
+            Err(_) => None,
+        };
+        host.push(("flow_lm.duration_delta.base", vec![dims.d], le(&base)));
+        if let Some(weight) = &weight {
+            host.push(("flow_lm.duration_delta.weight", vec![dims.d, dd.dim], le(weight)));
+        }
+        // The runtime's sum must be the one exported, or a change of speed would change more.
+        let host_sum = ptts::DurationDelta::new(dd.clone(), weight, base)
+            .and_then(|d| d.conditions(value))
+            .map_err(anyhow::Error::msg)?;
+        anyhow::ensure!(
+            host_sum.iter().zip(&exported).all(|(a, b)| (a - b).abs() < 1e-4),
+            "duration_delta recomputed on the host differs from the exported conditions"
+        );
+        duration_delta = Some(serde_json::json!({
+            "scale_factor": dd.scale_factor, "dim": dd.dim, "max_period": dd.max_period,
+            "value": value,
+        }));
+    }
     let views: HashMap<&str, TensorView> = host
         .iter()
         .map(|(n, s, b)| Ok((*n, TensorView::new(Dtype::F32, s.clone(), b)?)))
@@ -406,6 +446,7 @@ fn main() -> Result<()> {
         "voices": voices.iter().map(|(n, _, _)| n).collect::<Vec<_>>(),
         "languages": cfg.languages,
         "conditions": given,
+        "duration_delta": duration_delta,
         "files": files,
     });
     std::fs::write(args.out.join("bundle.json"), serde_json::to_vec_pretty(&meta)?)?;
