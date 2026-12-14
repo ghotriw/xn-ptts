@@ -331,6 +331,25 @@ fn check_temperature(temperature: f32) -> Result<(), String> {
     Ok(())
 }
 
+/// Change the speaking rate from the next `ptts_speak` on, on a checkpoint that takes
+/// `duration_delta`: negative is faster, 0 the model's own pace. -0.4 to 0.4 is the useful range.
+/// Returns false for a value that is not finite, a bundle without the data, or the CPU engine;
+/// see `ptts_last_error`.
+///
+/// # Safety
+/// `h` must come from `ptts_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptts_set_duration_delta(h: *mut PttsHandle, value: f32) -> bool {
+    let h = unsafe { &mut *h };
+    match guarded(|| h.engine.set_duration_delta(value)) {
+        Ok(()) => true,
+        Err(e) => {
+            h.last_error = Some(c_string(&e));
+            false
+        }
+    }
+}
+
 /// Seed the sampling from every `ptts_speak` on until it is set again: on the same device and
 /// model, the same seed gives the same audio, another seed another take of the same text.
 ///

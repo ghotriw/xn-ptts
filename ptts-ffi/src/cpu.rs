@@ -101,6 +101,11 @@ impl Engine {
     }
 
     /// Sample at `temperature`, already checked, from the next utterance on.
+    /// Core ML bundles only for now: this engine fixes the conditions when it loads.
+    pub fn set_duration_delta(&mut self, _value: f32) -> Result<(), String> {
+        Err("changing duration_delta is not supported on the CPU engine yet".into())
+    }
+
     pub fn set_temperature(&mut self, temperature: f32) {
         self.temperature = Some(temperature);
     }

@@ -58,6 +58,11 @@ const char *ptts_languages(const PttsHandle *h);
 /// Sample at `temperature` from the next ptts_speak on: higher varies more, 0 removes the
 /// randomness. The default is the model's. False for a negative, infinite or NaN temperature.
 bool ptts_set_temperature(PttsHandle *h, float temperature);
+/// Change the speaking rate from the next ptts_speak on: negative is faster, 0 the model's own
+/// pace, and -0.4 to 0.4 the useful range. Needs a Core ML bundle exported from a checkpoint that
+/// takes duration_delta. False for a value that is not finite, a bundle without that, a voice with
+/// conditions of its own, or the CPU engine.
+bool ptts_set_duration_delta(PttsHandle *h, float value);
 /// Seed the sampling from every ptts_speak on until it is set again: on the same device and model,
 /// the same seed gives the same audio, another seed another take of the same text.
 void ptts_set_seed(PttsHandle *h, uint64_t seed);

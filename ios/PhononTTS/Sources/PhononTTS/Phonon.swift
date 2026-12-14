@@ -188,6 +188,19 @@ public final class Phonon: @unchecked Sendable {
         }
     }
 
+    // The same flag as word timestamps: the pinned framework has neither symbol.
+    #if PTTS_WORD_TIMESTAMPS
+    /// Change the speaking rate from the next utterance on: negative is faster, 0 the model's
+    /// own pace, and -0.4 to 0.4 the useful range. Throws for a value that is not finite, or a
+    /// bundle whose checkpoint or export does not allow it.
+    public func setDurationDelta(_ value: Float) async throws {
+        let h = Pointer(p: handle)
+        try await Self.run(on: queue) {
+            guard ptts_set_duration_delta(h.p, value) else { throw Self.lastError(h.p) }
+        }
+    }
+    #endif
+
     /// Seed the sampling from the next utterance on, until set again: the same seed gives the same
     /// audio, another seed another take of the same text.
     public func setSeed(_ seed: UInt64) async {
