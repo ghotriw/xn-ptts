@@ -319,12 +319,11 @@ fn voice_from_kv_cache<B: Backend>(
         let kv = |i: usize| -> Result<Tensor<f32, B>> {
             cache.narrow(0, i..i + 1)?.contiguous()?.reshape((batch, seq_len, num_heads, head_dim))
         };
-        layer_states.push(LayerAttentionState::FlowLm(StreamingMHAState {
-            k_cache: kv(0)?,
-            v_cache: kv(1)?,
-            current_end: seq_len,
-            ring: None,
-        }));
+        layer_states.push(LayerAttentionState::FlowLm(StreamingMHAState::new(
+            kv(0)?,
+            kv(1)?,
+            seq_len,
+        )));
     }
     Ok(StreamingTransformerState { layer_states })
 }

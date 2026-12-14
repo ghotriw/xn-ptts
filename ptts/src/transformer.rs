@@ -22,6 +22,20 @@ pub struct StreamingMHAState<T: WithDTypeF, B: Backend> {
     /// Set when the cache is a ring of slots rather than appended to, see
     /// [`StreamingTransformer::start_ring`].
     pub ring: Option<RingSlots>,
+    /// Set on the alignment layer only, see [`crate::alignment::AlignmentHead`].
+    pub(crate) alignment: Option<AlignmentTap>,
+}
+
+/// Some of a layer's heads' attention to the text, recorded per query: the prefill's last
+/// (BOS), then each frame's.
+#[derive(Clone, Debug)]
+pub(crate) struct AlignmentTap {
+    /// The heads whose probabilities are kept.
+    pub heads: Vec<usize>,
+    /// The text's KV slots, set from the prefill.
+    pub text: std::ops::Range<usize>,
+    /// `rows[query][i]` is head `heads[i]`'s probabilities over the text.
+    pub rows: Vec<Vec<Vec<f32>>>,
 }
 
 /// A flow-LM cache used as a ring: rows stay in their slots, and new rows take the slots of
@@ -53,6 +67,13 @@ impl RingSlots {
 }
 
 impl<T: WithDTypeF, B: Backend> StreamingMHAState<T, B> {
+    /// A state over caches filled up to `current_end`, appended to rather than a ring: what a
+    /// frontend restoring a saved cache builds (`ptts-wasm`). Recording for word timestamps,
+    /// which only `Synth` sets up, starts off.
+    pub fn new(k_cache: Tensor<T, B>, v_cache: Tensor<T, B>, current_end: usize) -> Self {
+        Self { k_cache, v_cache, current_end, ring: None, alignment: None }
+    }
+
     pub fn device(&self) -> &B {
         self.k_cache.device()
     }
@@ -176,7 +197,7 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
         let dev = &self.device;
         let k_cache = Tensor::zeros(shape, dev)?;
         let v_cache = Tensor::zeros(shape, dev)?;
-        Ok(StreamingMHAState { k_cache, v_cache, current_end: 0, ring: None })
+        Ok(StreamingMHAState { k_cache, v_cache, current_end: 0, ring: None, alignment: None })
     }
 
     #[tracing::instrument(name = "attn", skip_all)]
@@ -249,6 +270,28 @@ impl<Q: BackendQ> StreamingMultiheadAttention<Q> {
             let (k, v) = state.complete_kv(&k, &v)?;
             (q, k, v)
         };
+
+        if let Some(AlignmentTap { heads, text, rows }) = &mut state.alignment {
+            // The final query is BOS during prefill and the current frame
+            // afterwards. It sees the entire filled cache, including itself.
+            if rows.is_empty() {
+                // The last prefill positions are the text followed by BOS,
+                // regardless of the voice length and optional prefix sinks.
+                let end = k.dims()[1] - 1;
+                *text = end - text.len()..end;
+            }
+            let mut per_head = Vec::with_capacity(heads.len());
+            for &head in heads.iter() {
+                let h = head..head + 1;
+                let query =
+                    q.narrow(1, t - 1..t)?.narrow(2, h.clone())?.contiguous()?.reshape((1, d))?;
+                let keys = k.narrow(2, h)?.contiguous()?.reshape((k.dims()[1], d))?;
+                let probs = query.matmul_t(&keys)?.scale(Q::T::from_f32(inv_sqrt_d))?.softmax()?;
+                let row = probs.narrow(1, text.clone())?.contiguous()?.to_vec()?;
+                per_head.push(row.into_iter().map(|x| x.to_f32()).collect());
+            }
+            rows.push(per_head);
+        }
 
         let x = if t == 1 {
             q.sdpa_decode(&k, &v, mask, inv_sqrt_d)?
@@ -484,6 +527,7 @@ impl<T: WithDTypeF, B: Backend> StreamingTransformerState<T, B> {
                         v_cache,
                         current_end: used,
                         ring: None,
+                        alignment: None,
                     })
                 }
             };
@@ -1171,6 +1215,7 @@ mod with_seq_budget_tests {
                 v_cache: v,
                 current_end: used,
                 ring: None,
+                alignment: None,
             })],
         }
     }

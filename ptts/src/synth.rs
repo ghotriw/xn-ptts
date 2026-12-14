@@ -57,6 +57,7 @@
 //! Driving the loop by hand, from an event loop with no threads to spawn, as
 //! `ptts-wasm` does, is what [`crate::tts_model::TTSModel`]'s primitives are for.
 
+use crate::alignment::{AlignmentHead, SpeechEnvelope, TimestampPlan, WordTimestamp};
 use crate::comp::{AudioModule, Chain, ModuleConfig};
 use crate::conditioners::Conditioners;
 use crate::flow_lm::{NormalRng, StepInput};
@@ -232,6 +233,30 @@ impl std::str::FromStr for Quant {
 /// [`SynthBuilder`] was configured with.
 #[derive(Clone, Debug, Default)]
 pub struct SpeechOptions {
+    /// Capture word intervals on one-shot streams, available via
+    /// [`SpeechStream::take_word_timestamps`]; a session refuses it. On CUDA such a stream runs without a CUDA graph,
+    /// whose recorded step cannot read the attention. A checkpoint with no alignment head known
+    /// (see [`crate::checkpoint::Checkpoint::alignment`]) fails the request unless
+    /// `alignment_head` names one; text whose words cannot be found is still spoken, without
+    /// timestamps, with a warning.
+    pub word_timestamps: bool,
+    /// Override normalization for this utterance. Timestamps need the original text, so a
+    /// frontend that changes language without rebuilding (`ptts-ffi`'s `set_language`) passes
+    /// it here rather than normalizing the text itself.
+    pub normalize: Option<Normalize>,
+    /// The flow-LM head word timestamps read, in place of the one known for the checkpoint.
+    /// Needed for a checkpoint none is known for.
+    pub alignment_head: Option<AlignmentHead>,
+    /// Seconds added to every word's start and end before they are moved out of pauses, in
+    /// place of the checkpoint's own shift (zero when the head is given and this is not):
+    /// the head's attention runs ahead of, or behind, the audio by a steady amount.
+    pub alignment_shift_s: Option<f64>,
+    /// For calibration only: more sets of heads read on the same generation, each averaged,
+    /// shifted by its seconds and aligned on its own, whose timestamps
+    /// [`SpeechStream::take_probe_timestamps`] returns in this order. They need not include
+    /// `word_timestamps`.
+    #[doc(hidden)]
+    pub alignment_probes: Vec<(Vec<AlignmentHead>, f64)>,
     pub voice: Option<String>,
     pub temperature: Option<f32>,
     pub seed: Option<u64>,
@@ -315,6 +340,22 @@ fn resolve(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
         max_tokens_per_chunk: opts.max_tokens_per_chunk.unwrap_or(defaults.max_tokens_per_chunk),
         post_process: opts.post_process.clone().unwrap_or_else(|| defaults.post_process.clone()),
     })
+}
+
+/// What a session is built with: [`resolve`]'s settings and how it normalizes text.
+fn session_settings(
+    defaults: &Defaults,
+    normalize: Normalize,
+    opts: &SpeechOptions,
+) -> Result<(Defaults, Normalize)> {
+    // Refused rather than dropped: a session's stream captures no attention, so the caller
+    // would get an empty list and no reason why.
+    if opts.word_timestamps || !opts.alignment_probes.is_empty() {
+        return Err(Error::invalid_argument(
+            "word timestamps are only available on one-shot streams, not on a session",
+        ));
+    }
+    Ok((resolve(defaults, opts)?, opts.normalize.unwrap_or(normalize)))
 }
 
 /// A registered voice: the conditioning embedding, plus the encoding of
@@ -404,6 +445,35 @@ impl<V> Recent<V> {
 }
 
 impl<Q: BackendQ> SynthOf<Q> {
+    /// The head word timestamps read for this checkpoint, and the shift for it, when the
+    /// request names none.
+    fn known_alignment(&self) -> std::result::Result<(AlignmentHead, f64), String> {
+        let alignment = self.cfg.alignment.ok_or(
+            "no alignment head is known for this checkpoint: its config.json has no \
+             `alignment`. For a local copy of a published checkpoint, add the line the \
+             \"Word timestamps\" section of ptts/README.md gives for it; otherwise name a \
+             head with `SpeechOptions::alignment_head` (`--alignment-head`)",
+        )?;
+        Ok((alignment.head(), alignment.shift_s))
+    }
+
+    /// `heads`, if there are any and each is one of the flow LM's.
+    fn check_alignment_heads(
+        &self,
+        heads: Vec<AlignmentHead>,
+    ) -> std::result::Result<Vec<AlignmentHead>, String> {
+        let (layers, per_layer) = (self.cfg.flow_lm.num_layers, self.cfg.flow_lm.num_heads);
+        if heads.is_empty() {
+            return Err("no alignment heads given".into());
+        }
+        match heads.iter().find(|h| h.layer >= layers || h.head >= per_layer) {
+            Some(h) => Err(format!(
+                "alignment head {h} is outside the flow LM's {layers} layers of {per_layer} heads"
+            )),
+            None => Ok(heads),
+        }
+    }
+
     /// Build a session, sized to `seq_budget`.
     fn session_at(&self, settings: &Defaults, seq_budget: usize) -> Result<SessionOf<Q>> {
         let (base, cfg_base) =
@@ -769,11 +839,14 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn session(&self, opts: &SpeechOptions, max_seq_len: usize) -> Result<Session> {
-        Ok(Session(Box::new(self.session_at(&resolve(&self.defaults, opts)?, max_seq_len)?)))
+        let (settings, normalize) = session_settings(&self.defaults, self.normalize, opts)?;
+        let mut session = self.session_at(&settings, max_seq_len)?;
+        session.normalize = normalize;
+        Ok(Session(Box::new(session)))
     }
 
     fn session_default(&self, opts: &SpeechOptions) -> Result<Session> {
-        let settings = resolve(&self.defaults, opts)?;
+        let (settings, normalize) = session_settings(&self.defaults, self.normalize, opts)?;
         let tokens = settings.max_tokens_per_chunk.min(plan::MAX_FIT_TOKENS);
         let prompt = match self.voice_for(settings.voice.as_deref())? {
             Some((_, voice)) => voice.emb.dim(1usize)?,
@@ -782,7 +855,9 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         let seq_budget = prompt.max(plan::PROMPT_SEQ_HEADROOM)
             + tokens
             + plan::frame_budget(tokens, self.cfg.mimi.frame_rate);
-        Ok(Session(Box::new(self.session_at(&settings, seq_budget)?)))
+        let mut session = self.session_at(&settings, seq_budget)?;
+        session.normalize = normalize;
+        Ok(Session(Box::new(session)))
     }
 
     fn stream_with(&self, text: &str, opts: &SpeechOptions) -> Result<SpeechStream> {
@@ -798,14 +873,66 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         rng: Box<dyn crate::flow_lm::Rng + Send>,
     ) -> Result<SpeechStream> {
         let settings = resolve(&self.defaults, opts)?;
-        let chunks = plan_chunks(
-            &self.model,
-            self.cfg.mimi.frame_rate,
-            text,
-            settings.max_tokens_per_chunk,
-            self.normalize,
-            Some(plan::MAX_FIT_TOKENS),
-        )?;
+        let normalize = opts.normalize.unwrap_or(self.normalize);
+        // Asked for timestamps a checkpoint cannot give, with no head known for it or one
+        // outside it, a request fails before any audio: a mistake in setup shows at once.
+        // Text they cannot be planned for is still spoken, without them, below.
+        let main = match opts.word_timestamps {
+            false => None,
+            true => Some(
+                opts.alignment_head
+                    .map_or_else(|| self.known_alignment(), |head| Ok((head, 0.0)))
+                    .and_then(|(head, shift)| {
+                        let shift = opts.alignment_shift_s.unwrap_or(shift);
+                        Ok((self.check_alignment_heads(vec![head])?, shift))
+                    })
+                    .map_err(Error::invalid_argument)?,
+            ),
+        };
+        let probes = opts
+            .alignment_probes
+            .iter()
+            .map(|(heads, shift)| self.check_alignment_heads(heads.clone()).map(|h| (h, *shift)))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Error::invalid_argument)?;
+        let planned = if main.is_some() || !probes.is_empty() {
+            let tokenizer = self.model.flow_lm.conditioner.tokenizer.as_ref();
+            let planned = tokenizer
+                .ok_or_else(|| "the model has no tokenizer".to_owned())
+                .and_then(|tokenizer| {
+                    TimestampPlan::new(
+                        tokenizer.as_ref(),
+                        text,
+                        normalize,
+                        settings.max_tokens_per_chunk,
+                        plan::MAX_FIT_TOKENS,
+                        self.cfg.mimi.frame_rate,
+                    )
+                });
+            match planned {
+                Ok((chunks, plan)) => Some((chunks, Timestamps { plan, main, probes })),
+                Err(e) => {
+                    tracing::warn!("speaking without word timestamps: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let (chunks, timestamps) = match planned {
+            Some((chunks, plan)) => (chunks, Some(plan)),
+            None => (
+                plan_chunks(
+                    &self.model,
+                    self.cfg.mimi.frame_rate,
+                    text,
+                    settings.max_tokens_per_chunk,
+                    normalize,
+                    Some(plan::MAX_FIT_TOKENS),
+                )?,
+                None,
+            ),
+        };
         // A one-shot call is a session sized to this text and dropped afterwards,
         // so there is one generation path rather than two. The voice prompt gets its
         // real length, as the session's own check counts it, and never less than
@@ -816,7 +943,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         };
         let text = chunks.iter().map(|c| c.tokens.len() + c.frame_budget).max().unwrap_or(0);
         let seq_budget = text + prompt.max(plan::PROMPT_SEQ_HEADROOM);
-        self.session_at(&settings, seq_budget)?.stream_chunks(chunks, rng)
+        self.session_at(&settings, seq_budget)?.stream_chunks(chunks, rng, timestamps)
     }
 
     fn quant(&self) -> Quant {
@@ -935,7 +1062,7 @@ impl<Q: BackendQ> SessionOf<Q> {
             self.normalize,
             fit_to,
         )?;
-        self.stream_chunks(chunks, rng)
+        self.stream_chunks(chunks, rng, None)
     }
 
     /// Start the two worker threads for an already-planned set of chunks.
@@ -946,6 +1073,7 @@ impl<Q: BackendQ> SessionOf<Q> {
         &self,
         chunks: Vec<Chunk>,
         rng: Box<dyn crate::flow_lm::Rng + Send>,
+        timestamps: Option<Timestamps>,
     ) -> Result<SpeechStream> {
         // `Chunk::seq_budget` reserves PROMPT_SEQ_HEADROOM for a voice prompt whose
         // real length this session knows, so it over-states what is needed for
@@ -986,6 +1114,14 @@ impl<Q: BackendQ> SessionOf<Q> {
 
         let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Result<Vec<f32>>>(PCM_QUEUE);
 
+        let (capture, mut emitter, word_rx, probe_rx) = match timestamps {
+            Some(timestamps) => {
+                let (capture, emitter, main, probes) =
+                    WordCapture::new(timestamps, self.sample_rate());
+                (Some(capture), Some(emitter), main, probes)
+            }
+            None => (None, None, None, Vec::new()),
+        };
         let workers = if self.inline_decode {
             // One shared command queue (Metal): a second thread has no second execution
             // unit to overlap onto, and only adds cross-thread contention for that queue. Decode
@@ -994,10 +1130,28 @@ impl<Q: BackendQ> SessionOf<Q> {
             let graphs = Arc::clone(&self.graphs);
             let handle = std::thread::spawn(move || {
                 let _in_flight = in_flight;
-                let result = with_step_graph(&graphs, &base_state, needed, &cfg_base, |graph| {
-                    let (base, cfg) = (&base_state, &cfg_base);
-                    run_inline(&model, graph, chunks, base, cfg, rng, mimi_init, &pcm_tx, post)
-                });
+                let result = with_step_graph(
+                    &graphs,
+                    &base_state,
+                    needed,
+                    &cfg_base,
+                    capture.is_some(),
+                    |graph| {
+                        run_inline(
+                            &model,
+                            graph,
+                            chunks,
+                            &base_state,
+                            &cfg_base,
+                            rng,
+                            mimi_init,
+                            &pcm_tx,
+                            post,
+                            capture,
+                            emitter,
+                        )
+                    },
+                );
                 if let Err(e) = result {
                     let _ = pcm_tx.send(Err(e));
                 }
@@ -1024,7 +1178,11 @@ impl<Q: BackendQ> SessionOf<Q> {
                 let mut skip = post.latency();
                 while let Ok(frame) = latent_rx.recv() {
                     let first = match frame {
-                        Frame::ChunkEnd => {
+                        Frame::ChunkEnd(words) => {
+                            // Everything before it is already decoded and out.
+                            if let Some(emitter) = emitter.as_mut() {
+                                emitter.emit(words);
+                            }
                             state = mimi_init.clone();
                             fade.restart();
                             continue;
@@ -1042,15 +1200,15 @@ impl<Q: BackendQ> SessionOf<Q> {
                     // call over several is much cheaper than one call per frame.
                     // Only what is already waiting is taken, so no frame is ever
                     // held back for a batch to fill — the first one included.
-                    let mut reset_after = false;
+                    let mut reset_after = None;
                     let mut batch = vec![first];
                     while batch.len() < DECODE_BATCH {
                         let Ok(frame) = latent_rx.try_recv() else { break };
                         match frame {
                             // Past a chunk boundary the codec state resets, so the
                             // batch has to stop here and resume on the next frame.
-                            Frame::ChunkEnd => {
-                                reset_after = true;
+                            Frame::ChunkEnd(words) => {
+                                reset_after = Some(words);
                                 break;
                             }
                             Frame::Latent(latent) => match decode_model.mimi_latent(latent) {
@@ -1077,6 +1235,9 @@ impl<Q: BackendQ> SessionOf<Q> {
                         .and_then(first_batch_pcm)
                         .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                         .map_err(Error::from);
+                    if let (Some(emitter), Ok(pcm)) = (emitter.as_mut(), &pcm) {
+                        emitter.push(pcm);
+                    }
                     let failed = pcm.is_err();
                     if decode_tx.send(pcm).is_err() || failed {
                         return;
@@ -1084,7 +1245,10 @@ impl<Q: BackendQ> SessionOf<Q> {
                     if let Some(first_tx) = first_tx.take() {
                         let _ = first_tx.send(());
                     }
-                    if reset_after {
+                    if let Some(words) = reset_after {
+                        if let Some(emitter) = emitter.as_mut() {
+                            emitter.emit(words);
+                        }
                         state = mimi_init.clone();
                         fade.restart();
                     }
@@ -1104,10 +1268,19 @@ impl<Q: BackendQ> SessionOf<Q> {
             let backbone_handle = std::thread::spawn(move || {
                 // Dropped when this thread ends, which is after its last write.
                 let _in_flight = in_flight;
-                let result = with_step_graph(&graphs, &base_state, needed, &cfg_base, |graph| {
-                    let (base, cfg) = (&base_state, &cfg_base);
-                    run_backbone(&model, graph, chunks, base, cfg, rng, &latent_tx, first_rx)
-                });
+                let result = with_step_graph(
+                    &graphs,
+                    &base_state,
+                    needed,
+                    &cfg_base,
+                    capture.is_some(),
+                    |graph| {
+                        let (base, cfg) = (&base_state, &cfg_base);
+                        run_backbone(
+                            &model, graph, chunks, base, cfg, rng, &latent_tx, first_rx, capture,
+                        )
+                    },
+                );
                 if let Err(e) = result {
                     let _ = pcm_tx.send(Err(e));
                 }
@@ -1117,6 +1290,8 @@ impl<Q: BackendQ> SessionOf<Q> {
         };
 
         Ok(SpeechStream {
+            word_rx,
+            probe_rx,
             rx: Some(pcm_rx),
             sample_rate: self.sample_rate(),
             failed: false,
@@ -1185,7 +1360,7 @@ impl<Q: BackendQ> SessionApi for SessionOf<Q> {
             frames_after_eos,
             frame_budget,
         };
-        self.stream_chunks(vec![chunk], rng)
+        self.stream_chunks(vec![chunk], rng, None)
     }
 }
 
@@ -1242,7 +1417,8 @@ fn finish_pcm(
 /// Messages from the flow-LM thread to the decoder thread.
 enum Frame<Q: BackendQ> {
     Latent(MimiLatent<Q>),
-    ChunkEnd,
+    /// The chunk's words, aligned, to be handed out once its audio has been decoded.
+    ChunkEnd(ChunkWords),
 }
 
 /// A chunk's flow-LM state: the stream's own copy of the primed state, with its null branch
@@ -1261,6 +1437,7 @@ impl<'a, Q: BackendQ> Flow<'a, Q> {
         cfg_base: &Option<(f32, TTSState<Q>)>,
         graph: Option<&'a mut StepGraph<Q>>,
         tokens: &[u32],
+        capture: Option<&[(usize, Vec<usize>)]>,
     ) -> Result<Self> {
         if let Some(graph) = graph {
             graph.begin(model, base, tokens)?;
@@ -1268,6 +1445,19 @@ impl<'a, Q: BackendQ> Flow<'a, Q> {
         }
         let mut state = base.clone();
         let mut cfg_state = cfg_base.clone();
+        // A model without that layer records nothing, which `WordCapture::finish`
+        // reports, and the speech goes on without timestamps.
+        for (layer, heads) in capture.unwrap_or_default() {
+            if let Some(crate::transformer::LayerAttentionState::FlowLm(layer)) =
+                state.flow_lm_state.transformer_state.layer_states.get_mut(*layer)
+            {
+                layer.alignment = Some(crate::transformer::AlignmentTap {
+                    heads: heads.clone(),
+                    text: 0..tokens.len(),
+                    rows: Vec::new(),
+                });
+            }
+        }
         model.prompt_text_and_bos(&mut state, tokens)?;
         if let Some((_, null_state)) = cfg_state.as_mut() {
             model.prompt_text_null_and_bos(null_state)?;
@@ -1328,17 +1518,201 @@ fn with_step_graph<Q: BackendQ>(
     base_state: &TTSState<Q>,
     needed: usize,
     cfg_base: &Option<(f32, TTSState<Q>)>,
+    capture: bool,
     run: impl FnOnce(Option<&mut StepGraph<Q>>) -> Result<()>,
 ) -> Result<()> {
     let mut graph = match cfg_base {
-        None => graphs.take(base_state, needed),
-        Some(_) => None,
+        // Recorded device steps bypass the host attention tap.
+        None if !capture => graphs.take(base_state, needed),
+        _ => None,
     };
     let result = run(graph.as_mut());
     if let Some(graph) = graph {
         graphs.put(graph);
     }
     result
+}
+
+/// What a stream reads timestamps with: the plan, the heads for
+/// [`SpeechStream::take_word_timestamps`] if asked for, and any calibration probes.
+struct Timestamps {
+    plan: TimestampPlan,
+    main: Option<(Vec<AlignmentHead>, f64)>,
+    probes: Vec<(Vec<AlignmentHead>, f64)>,
+}
+
+/// One set of heads, averaged and aligned on its own, with its own copy of the plan.
+struct Reader {
+    /// The layer and the index into that layer's [`crate::transformer::AlignmentTap::heads`]
+    /// of each head read.
+    heads: Vec<(usize, usize)>,
+    plan: TimestampPlan,
+}
+
+/// A chunk's aligned words, by reader, already shifted.
+#[derive(Default)]
+struct ChunkWords {
+    by_reader: Vec<(usize, Vec<WordTimestamp>)>,
+}
+
+/// Hands words out where the audio is: it hears every sample delivered, moves the boundaries
+/// that fell in a pause onto the speech ([`SpeechEnvelope::snap`]), and sends each reader's
+/// words to its receiver. A word therefore goes out only once its audio exists. A
+/// post-processing chain with latency holds a chunk's last samples back until the next
+/// chunk's audio, so with one the envelope reaches that much less far when a chunk's words go
+/// out. None is configured by default; `ptts-openai-server`'s `--gain-db` above zero adds a
+/// limiter with 5 ms of lookahead, one envelope window.
+struct WordEmitter {
+    envelope: SpeechEnvelope,
+    txs: Vec<std::sync::mpsc::Sender<WordTimestamp>>,
+}
+
+impl WordEmitter {
+    fn push(&mut self, pcm: &[f32]) {
+        self.envelope.push(pcm);
+    }
+
+    fn emit(&mut self, chunk: ChunkWords) {
+        for (reader, mut words) in chunk.by_reader {
+            self.envelope.snap(&mut words);
+            for word in words {
+                let _ = self.txs[reader].send(word);
+            }
+        }
+    }
+}
+
+struct WordCapture {
+    /// The heads to record, by layer.
+    taps: Vec<(usize, Vec<usize>)>,
+    /// `None` once a reader has failed: the others go on.
+    readers: Vec<Option<Reader>>,
+    frame_seconds: f64,
+    frames: usize,
+}
+
+type WordRx = std::sync::mpsc::Receiver<WordTimestamp>;
+
+impl WordCapture {
+    /// The capture, the emitter for audio at `sample_rate`, the main reader's receiver, and
+    /// the probes' in order.
+    fn new(
+        timestamps: Timestamps,
+        sample_rate: u32,
+    ) -> (Self, WordEmitter, Option<WordRx>, Vec<WordRx>) {
+        let Timestamps { plan, main, probes } = timestamps;
+        let mut taps = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+        for head in main.iter().chain(&probes).flat_map(|(heads, _)| heads) {
+            let heads = taps.entry(head.layer).or_default();
+            if !heads.contains(&head.head) {
+                heads.push(head.head);
+            }
+        }
+        let index = |head: &AlignmentHead| {
+            (head.layer, taps[&head.layer].iter().position(|&h| h == head.head).unwrap_or(0))
+        };
+        let (mut readers, mut txs) = (Vec::new(), Vec::new());
+        let mut reader = |(heads, shift): &(Vec<AlignmentHead>, f64)| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let heads = heads.iter().map(index).collect();
+            readers.push(Some(Reader { heads, plan: plan.clone().with_shift(*shift) }));
+            txs.push(tx);
+            rx
+        };
+        let main_rx = main.as_ref().map(&mut reader);
+        let probe_rx = probes.iter().map(&mut reader).collect();
+        let capture = Self {
+            taps: taps.into_iter().collect(),
+            readers,
+            frame_seconds: plan.frame_seconds,
+            frames: 0,
+        };
+        let emitter = WordEmitter { envelope: SpeechEnvelope::new(sample_rate), txs };
+        (capture, emitter, main_rx, probe_rx)
+    }
+
+    /// Align one chunk's attention rows. `emitted` is the number of frames whose audio
+    /// went out: the step that runs ahead of an asynchronous device's readback records
+    /// a row for a frame that is then dropped, so rows past it are not the chunk's.
+    /// Row `i` is frame `i`: the first frame reuses the prefill's BOS output, so the
+    /// prefill row is frame 0's and no step adds a row of its own for it.
+    fn finish<Q: BackendQ>(
+        &mut self,
+        flow: &Flow<'_, Q>,
+        saw_eos: bool,
+        emitted: usize,
+    ) -> Result<ChunkWords> {
+        let Flow::Own(state, _) = flow else {
+            return Err(Error::unsupported("recorded graph cannot capture timestamps"));
+        };
+        let layers = &state.flow_lm_state.transformer_state.layer_states;
+        let mut rows_by_layer = std::collections::BTreeMap::new();
+        for (layer, _) in &self.taps {
+            let Some(crate::transformer::LayerAttentionState::FlowLm(state)) = layers.get(*layer)
+            else {
+                return Err(Error::unsupported("missing alignment layer"));
+            };
+            let rows = &state
+                .alignment
+                .as_ref()
+                .ok_or_else(|| Error::unsupported("missing attention rows"))?
+                .rows;
+            if rows.len() < emitted {
+                return Err(Error::unsupported("fewer attention rows than frames"));
+            }
+            rows_by_layer.insert(*layer, &rows[..emitted]);
+        }
+        let offset = self.frames as f64 * self.frame_seconds;
+        // Advance by the audio whatever comes of the alignment, so a failure is the last.
+        self.frames += emitted;
+        let mut out = Vec::new();
+        for (i, slot) in self.readers.iter_mut().enumerate() {
+            let Some(reader) = slot else { continue };
+            let rows: Vec<Vec<f32>> = (0..emitted)
+                .map(|frame| {
+                    let mut sum: Vec<f32> = Vec::new();
+                    for &(layer, i) in &reader.heads {
+                        let row = &rows_by_layer[&layer][frame][i];
+                        if sum.is_empty() {
+                            sum = row.clone();
+                        } else {
+                            sum.iter_mut().zip(row).for_each(|(s, r)| *s += r);
+                        }
+                    }
+                    let n = reader.heads.len() as f32;
+                    sum.iter_mut().for_each(|s| *s /= n);
+                    sum
+                })
+                .collect();
+            match reader.plan.finish_chunk(&rows, offset, saw_eos) {
+                Ok(words) => out.push((i, words)),
+                Err(e) => {
+                    tracing::warn!("word timestamps stopped: {e}");
+                    *slot = None;
+                }
+            }
+        }
+        Ok(ChunkWords { by_reader: out })
+    }
+}
+
+/// Finish a chunk's timestamps. A failure stops timestamps for the rest of the stream,
+/// with a warning, and never the speech: the words already sent stay available.
+fn finish_capture<Q: BackendQ>(
+    capture: &mut Option<WordCapture>,
+    flow: &Flow<'_, Q>,
+    saw_eos: bool,
+    emitted: usize,
+) -> ChunkWords {
+    let Some(c) = capture else { return ChunkWords::default() };
+    match c.finish(flow, saw_eos, emitted) {
+        Ok(words) => words,
+        Err(e) => {
+            tracing::warn!("word timestamps stopped: {e}");
+            *capture = None;
+            ChunkWords::default()
+        }
+    }
 }
 
 /// The autoregressive loop, shared by every frontend and every chunk.
@@ -1352,14 +1726,22 @@ fn run_backbone<Q: BackendQ>(
     mut rng: Box<dyn crate::flow_lm::Rng + Send>,
     latent_tx: &std::sync::mpsc::SyncSender<Frame<Q>>,
     first_decoded: std::sync::mpsc::Receiver<()>,
+    mut capture: Option<WordCapture>,
 ) -> Result<()> {
     // Taken after the first frame: only the stream's first audio is worth the wait.
     let mut first_decoded = Some(first_decoded);
     for chunk in chunks.iter() {
-        let mut flow =
-            Flow::start(model, base_state, cfg_base, graph.as_deref_mut(), &chunk.tokens)?;
+        let mut flow = Flow::start(
+            model,
+            base_state,
+            cfg_base,
+            graph.as_deref_mut(),
+            &chunk.tokens,
+            capture.as_ref().map(|c| c.taps.as_slice()),
+        )?;
         let mut prev: Option<Tensor<Q::T, Q::B>> = None;
         let mut eos = EosPolicy::new(chunk.frames_after_eos);
+        let mut emitted = 0;
 
         for _ in 0..chunk.frame_budget {
             let (next, frame_eos) = flow.step(model, prev.as_ref(), &mut rng)?;
@@ -1369,6 +1751,7 @@ fn run_backbone<Q: BackendQ>(
             if latent_tx.send(Frame::Latent(model.latent_for_mimi(&next)?)).is_err() {
                 return Ok(());
             }
+            emitted += 1;
             // A closed channel here means the decoder stopped, for the same reasons.
             if let Some(first_decoded) = first_decoded.take()
                 && first_decoded.recv().is_err()
@@ -1380,7 +1763,8 @@ fn run_backbone<Q: BackendQ>(
             }
             prev = Some(next);
         }
-        if latent_tx.send(Frame::ChunkEnd).is_err() {
+        let words = finish_capture(&mut capture, &flow, eos.saw_eos(), emitted);
+        if latent_tx.send(Frame::ChunkEnd(words)).is_err() {
             return Ok(());
         }
     }
@@ -1412,6 +1796,8 @@ fn run_inline<Q: BackendQ>(
     mimi_init: crate::mimi::MimiDecoderState<f32, Q::B>,
     pcm_tx: &std::sync::mpsc::SyncSender<Result<Vec<f32>>>,
     mut post: Chain,
+    mut capture: Option<WordCapture>,
+    mut emitter: Option<WordEmitter>,
 ) -> Result<()> {
     let mut mimi_state = mimi_init.clone();
     let mut fade = FadeIn::new(model.sample_rate());
@@ -1419,13 +1805,21 @@ fn run_inline<Q: BackendQ>(
     // was primed with, dropped here, and the stream's last are flushed below.
     let mut skip = post.latency();
     for chunk in chunks.iter() {
-        let mut flow =
-            Flow::start(model, base_state, cfg_base, graph.as_deref_mut(), &chunk.tokens)?;
+        let mut flow = Flow::start(
+            model,
+            base_state,
+            cfg_base,
+            graph.as_deref_mut(),
+            &chunk.tokens,
+            capture.as_ref().map(|c| c.taps.as_slice()),
+        )?;
         let mut prev: Option<Tensor<Q::T, Q::B>> = None;
         let mut eos = EosPolicy::new(chunk.frames_after_eos);
 
         let async_dev = model.device().is_async();
         let mut pending: Option<(_, FrameEos<Q>)> = None;
+        // Frames whose audio went out; a step run ahead and then dropped is not one.
+        let mut emitted = 0;
 
         for step in 0..chunk.frame_budget {
             let (next, frame_eos) = flow.step(model, prev.as_ref(), &mut rng)?;
@@ -1440,10 +1834,14 @@ fn run_inline<Q: BackendQ>(
                 let pcm = first_batch_pcm(prev_audio)
                     .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                     .map_err(Error::from);
+                if let (Some(emitter), Ok(pcm)) = (emitter.as_mut(), &pcm) {
+                    emitter.push(pcm);
+                }
                 let failed = pcm.is_err();
                 if pcm_tx.send(pcm).is_err() || failed {
                     return Ok(());
                 }
+                emitted += 1;
                 if eos.should_stop(prev_eos.resolve(model)?) {
                     break;
                 }
@@ -1469,12 +1867,16 @@ fn run_inline<Q: BackendQ>(
             let pcm = first_batch_pcm(audio)
                 .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                 .map_err(Error::from);
+            if let (Some(emitter), Ok(pcm)) = (emitter.as_mut(), &pcm) {
+                emitter.push(pcm);
+            }
             let failed = pcm.is_err();
             // A closed channel means the consumer went away; stop quietly and let the caller
             // report any error of its own.
             if pcm_tx.send(pcm).is_err() || failed {
                 return Ok(());
             }
+            emitted += 1;
             // Without guidance the eos logit is read back after the frame's audio, so the frame
             // waits on the device once instead of twice.
             if eos.should_stop(frame_eos.resolve(model)?) {
@@ -1485,10 +1887,18 @@ fn run_inline<Q: BackendQ>(
             let pcm = first_batch_pcm(prev_audio)
                 .map(|pcm| finish_pcm(pcm, &mut fade, &mut post, &mut skip))
                 .map_err(Error::from);
+            if let (Some(emitter), Ok(pcm)) = (emitter.as_mut(), &pcm) {
+                emitter.push(pcm);
+            }
             let failed = pcm.is_err();
             if pcm_tx.send(pcm).is_err() || failed {
                 return Ok(());
             }
+            emitted += 1;
+        }
+        let words = finish_capture(&mut capture, &flow, eos.saw_eos(), emitted);
+        if let Some(emitter) = emitter.as_mut() {
+            emitter.emit(words);
         }
         mimi_state = mimi_init.clone();
         fade.restart();
@@ -1515,6 +1925,8 @@ fn run_inline<Q: BackendQ>(
 /// lets it resume. Iteration and cleanup block, including waiting for the current
 /// model operation on cancellation or error. Use a blocking thread in async code.
 pub struct SpeechStream {
+    word_rx: Option<std::sync::mpsc::Receiver<WordTimestamp>>,
+    probe_rx: Vec<std::sync::mpsc::Receiver<WordTimestamp>>,
     /// `Option` so [`Drop`] can release it before joining: closing this receiver
     /// wakes a decoder blocked on output, which closes the latent receiver
     /// and wakes the backbone in turn.
@@ -1529,6 +1941,18 @@ pub struct SpeechStream {
 }
 
 impl SpeechStream {
+    /// Drain completed original-text word intervals in seconds. Call once more
+    /// after consuming the PCM stream. Chunks without EOS produce no intervals.
+    pub fn take_word_timestamps(&self) -> Vec<WordTimestamp> {
+        self.word_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default()
+    }
+
+    /// As [`Self::take_word_timestamps`], for [`SpeechOptions::alignment_probes`]`[i]`.
+    #[doc(hidden)]
+    pub fn take_probe_timestamps(&self, i: usize) -> Vec<WordTimestamp> {
+        self.probe_rx.get(i).map(|rx| rx.try_iter().collect()).unwrap_or_default()
+    }
+
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -2426,6 +2850,28 @@ mod tests {
     }
 
     #[test]
+    fn a_session_takes_the_normalization_it_is_given() {
+        let english = Normalize::for_lang(Lang::En);
+        let french = Normalize::for_lang(Lang::Fr);
+        let opts = SpeechOptions { normalize: Some(french), ..Default::default() };
+        assert_eq!(session_settings(&defaults(), english, &opts).unwrap().1, french);
+        let plain = SpeechOptions::default();
+        assert_eq!(session_settings(&defaults(), english, &plain).unwrap().1, english);
+    }
+
+    #[test]
+    fn a_session_refuses_word_timestamps_rather_than_dropping_them() {
+        let normalize = Normalize::for_lang(Lang::En);
+        for opts in [
+            SpeechOptions { word_timestamps: true, ..Default::default() },
+            SpeechOptions { alignment_probes: vec![(vec![], 0.0)], ..Default::default() },
+        ] {
+            let err = session_settings(&defaults(), normalize, &opts).err().unwrap();
+            assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        }
+    }
+
+    #[test]
     fn unset_options_leave_the_defaults_alone() {
         let d = defaults();
         let got = resolve(&d, &SpeechOptions::default()).unwrap();
@@ -2517,6 +2963,8 @@ mod tests {
         });
         full_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let stream = SpeechStream {
+            word_rx: None,
+            probe_rx: Vec::new(),
             rx: Some(pcm_rx),
             sample_rate: 24000,
             failed: false,
@@ -2544,6 +2992,8 @@ mod tests {
         });
         let other = std::thread::spawn(|| {});
         let mut stream = SpeechStream {
+            word_rx: None,
+            probe_rx: Vec::new(),
             rx: Some(rx),
             sample_rate: 24000,
             failed: false,
