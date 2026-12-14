@@ -359,116 +359,107 @@ pub(super) fn rewrite_text(
     lang: Lang,
     rules: Rules,
     unclaimed: impl Fn(&str) -> String,
+    mut emit: impl FnMut(std::ops::Range<usize>, &str),
 ) -> String {
     let words: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
-        let prev = out.last().map(String::as_str);
-        // A length unit with its power written as a digit after a number, "3136 mm2", "9174 mi2":
-        // an area or a volume, as the superscript is in the character pass.
-        if rules.has("numbers") && prev.is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit())) {
-            // In Japanese and Korean the unit runs on into the next characters: "mm2）が".
-            let lead = words[i].bytes().take_while(u8::is_ascii_alphanumeric).count();
-            let (body, end) = match words[i][lead..].starts_with(|c: char| !c.is_ascii()) {
-                true => words[i].split_at(lead),
-                false => split_suffix(words[i]),
-            };
-            let split = body.len().saturating_sub(1);
-            if body.is_ascii()
-                && body.len() >= 2
-                && let Some(area) = lang.area_unit(&body[..split], &body[split..])
-            {
-                out.push(format!("{area}{end}"));
-                i += 1;
-                continue;
-            }
-        }
-        if rules.has("abbreviations")
-            && let Some(read) = abbreviations::so_called(prev, words[i], lang)
-        {
-            out.push(read);
-            i += 1;
-            continue;
-        }
-        // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
-        if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
-            out.push(unclaimed(words[i]));
-            i += 1;
-            continue;
-        }
-        // A Norwegian year before 1900 stays as written after a word that dates it, "i 1895", as
-        // the later years do everywhere: the numbers rule would read it as a quantity, "tusen
-        // 895", which the model loses its way in.
-        if lang == Lang::No && rules.has("numbers") && old_year(prev, words[i]) {
-            out.push(unclaimed(words[i]));
-            i += 1;
-            continue;
-        }
-        let span = None
-            .or_else(|| {
-                rules.has("currency").then(|| currency::scaled(&words[i..], lang)).flatten()
-            })
-            .or_else(|| {
-                rules.has("currency").then(|| currency::unit_after(&words[i..], lang)).flatten()
-            })
-            .or_else(|| {
-                let before = i.checked_sub(1).map(|j| words[j]);
-                (lang == Lang::Hi && rules.has("numbers"))
-                    .then(|| hindi::span(before, &words[i..]))
-                    .flatten()
-            })
-            .or_else(|| {
-                rules.has("numbers").then(|| numbers::hindi_fraction(&words[i..], lang)).flatten()
-            })
-            .or_else(|| {
-                rules.has("numbers").then(|| numbers::spaced_thousands(&words[i..], lang)).flatten()
-            })
-            .or_else(|| {
-                rules.has("numbers").then(|| numbers::digit_run(&words[i..], lang)).flatten()
-            })
-            .or_else(|| {
-                rules.has("numbers").then(|| numbers::ending_in(prev, &words[i..], lang)).flatten()
-            })
-            .or_else(|| {
-                rules
-                    .has("abbreviations")
-                    .then(|| abbreviations::ranks(&words[i..], lang))
-                    .flatten()
-            })
-            .or_else(|| {
-                rules
-                    .has("local-dates")
-                    .then(|| local_dates::span(prev, &words[i..], lang))
-                    .flatten()
-            })
-            .or_else(|| {
-                (lang == Lang::Ja && rules.has("numbers"))
-                    .then(|| {
-                        japanese::date_before_weekday(&words[i..])
-                            .or_else(|| japanese::weekday(prev, &words[i..]))
-                            .or_else(|| japanese::country_code(&words[i..]))
-                    })
-                    .flatten()
-            });
-        if let Some((rewritten, used)) = span {
-            out.push(rewritten);
-            i += used;
-            continue;
-        }
-        // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
-        if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
-            out.push(unclaimed(words[i]));
-            i += 1;
-            continue;
-        }
-        // A Japanese or Korean word a rule rewrote inside may still carry symbols to spell.
-        let spelled =
-            |w: String| if matches!(lang, Lang::Ja | Lang::Ko) { unclaimed(&w) } else { w };
-        out.push(rewrite_word(words[i], lang, rules).map_or_else(|| unclaimed(words[i]), spelled));
-        i += 1;
+        let (read, used) =
+            rewrite_next(&words, i, out.last().map(String::as_str), lang, rules, &unclaimed);
+        emit(i..i + used, &read);
+        out.push(read);
+        i += used;
     }
     out.join(" ")
+}
+
+fn rewrite_next(
+    words: &[&str],
+    i: usize,
+    prev: Option<&str>,
+    lang: Lang,
+    rules: Rules,
+    unclaimed: &impl Fn(&str) -> String,
+) -> (String, usize) {
+    // A length unit with its power written as a digit after a number, "3136 mm2", "9174 mi2":
+    // an area or a volume, as the superscript is in the character pass.
+    if rules.has("numbers") && prev.is_some_and(|p| p.ends_with(|c: char| c.is_ascii_digit())) {
+        // In Japanese and Korean the unit runs on into the next characters: "mm2）が".
+        let lead = words[i].bytes().take_while(u8::is_ascii_alphanumeric).count();
+        let (body, end) = match words[i][lead..].starts_with(|c: char| !c.is_ascii()) {
+            true => words[i].split_at(lead),
+            false => split_suffix(words[i]),
+        };
+        let split = body.len().saturating_sub(1);
+        if body.is_ascii()
+            && body.len() >= 2
+            && let Some(area) = lang.area_unit(&body[..split], &body[split..])
+        {
+            return (format!("{area}{end}"), 1);
+        }
+    }
+    if rules.has("abbreviations")
+        && let Some(read) = abbreviations::so_called(prev, words[i], lang)
+    {
+        return (read, 1);
+    }
+    // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
+    if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
+        return (unclaimed(words[i]), 1);
+    }
+    // A Norwegian year before 1900 stays as written after a word that dates it, "i 1895", as
+    // the later years do everywhere: the numbers rule would read it as a quantity, "tusen
+    // 895", which the model loses its way in.
+    if lang == Lang::No && rules.has("numbers") && old_year(prev, words[i]) {
+        return (unclaimed(words[i]), 1);
+    }
+    let span = None
+        .or_else(|| rules.has("currency").then(|| currency::scaled(&words[i..], lang)).flatten())
+        .or_else(|| {
+            rules.has("currency").then(|| currency::unit_after(&words[i..], lang)).flatten()
+        })
+        .or_else(|| {
+            let before = i.checked_sub(1).map(|j| words[j]);
+            (lang == Lang::Hi && rules.has("numbers"))
+                .then(|| hindi::span(before, &words[i..]))
+                .flatten()
+        })
+        .or_else(|| {
+            rules.has("numbers").then(|| numbers::hindi_fraction(&words[i..], lang)).flatten()
+        })
+        .or_else(|| {
+            rules.has("numbers").then(|| numbers::spaced_thousands(&words[i..], lang)).flatten()
+        })
+        .or_else(|| rules.has("numbers").then(|| numbers::digit_run(&words[i..], lang)).flatten())
+        .or_else(|| {
+            rules.has("numbers").then(|| numbers::ending_in(prev, &words[i..], lang)).flatten()
+        })
+        .or_else(|| {
+            rules.has("abbreviations").then(|| abbreviations::ranks(&words[i..], lang)).flatten()
+        })
+        .or_else(|| {
+            rules.has("local-dates").then(|| local_dates::span(prev, &words[i..], lang)).flatten()
+        })
+        .or_else(|| {
+            (lang == Lang::Ja && rules.has("numbers"))
+                .then(|| {
+                    japanese::date_before_weekday(&words[i..])
+                        .or_else(|| japanese::weekday(prev, &words[i..]))
+                        .or_else(|| japanese::country_code(&words[i..]))
+                })
+                .flatten()
+        });
+    if let Some((rewritten, used)) = span {
+        return (rewritten, used);
+    }
+    // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
+    if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
+        return (unclaimed(words[i]), 1);
+    }
+    // A Japanese or Korean word a rule rewrote inside may still carry symbols to spell.
+    let spelled = |w: String| if matches!(lang, Lang::Ja | Lang::Ko) { unclaimed(&w) } else { w };
+    (rewrite_word(words[i], lang, rules).map_or_else(|| unclaimed(words[i]), spelled), 1)
 }
 
 /// The sentence punctuation a rule carries through at the end of a word, the other scripts'
@@ -576,7 +567,7 @@ mod tests {
 
     #[test]
     fn korean_events_named_by_a_date_are_not_decimals() {
-        let ko = |t| rewrite_text(t, Lang::Ko, Rules::DEFAULT, |w: &str| w.to_string());
+        let ko = |t| rewrite_text(t, Lang::Ko, Rules::DEFAULT, |w: &str| w.to_string(), |_, _| {});
         assert_eq!(ko("그는 3.1운동을 기념했다."), "그는 3.1운동을 기념했다.");
         assert_eq!(ko("5.18 민주화운동"), "5.18 민주화운동");
         assert_eq!(ko("6.25 전쟁"), "6.25 전쟁");
@@ -597,14 +588,14 @@ mod tests {
 
     #[test]
     fn norwegian_years_before_1900_stay_after_a_dating_word() {
-        let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string());
+        let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string(), |_, _| {});
         assert_eq!(no("i 1895, signerte"), "i 1895, signerte");
         assert_eq!(no("Året 1066 og høsten 1814."), "Året 1066 og høsten 1814.");
         // A count stays a count, a later year was already left, a Swedish year is not touched.
         assert_eq!(no("1895 menn"), "tusen 895 menn");
         assert_eq!(no("i 2009"), "i 2009");
         assert_eq!(
-            rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string()),
+            rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string(), |_, _| {}),
             "i tusen 895"
         );
     }

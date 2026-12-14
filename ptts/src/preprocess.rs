@@ -863,6 +863,20 @@ pub struct Normalize {
     rules: Rules,
 }
 
+/// One whitespace-delimited spoken word and the byte range of its source text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedWordSpan {
+    pub word: String,
+    pub source: std::ops::Range<usize>,
+}
+
+/// Normalized utterance with a source span for each spoken word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NormalizedText {
+    pub text: String,
+    pub words: Vec<NormalizedWordSpan>,
+}
+
 impl Normalize {
     /// Hand text to the tokenizer as written.
     pub const OFF: Self = Self { lang: None, rules: Rules::NONE };
@@ -915,6 +929,25 @@ impl Normalize {
             None => std::borrow::Cow::Borrowed(text),
             Some(lang) => std::borrow::Cow::Owned(normalize_text(text, lang, self.rules)),
         }
+    }
+
+    /// Normalize text and retain a source byte span for every resulting spoken word.
+    /// Words produced by a contextual rule share the full range consumed by that rule.
+    pub fn apply_with_spans(self, text: &str) -> NormalizedText {
+        let mut spans = Vec::new();
+        let normalized = match self.lang {
+            Some(lang) => normalize_impl(text, lang, self.rules, Some(&mut spans)),
+            None => {
+                spans.extend(source_words(text));
+                text.to_owned()
+            }
+        };
+        let words = normalized
+            .split_whitespace()
+            .zip(spans)
+            .map(|(word, source)| NormalizedWordSpan { word: word.to_owned(), source })
+            .collect();
+        NormalizedText { text: normalized, words }
     }
 }
 
@@ -1166,7 +1199,7 @@ fn fullwidth(c: char) -> Option<char> {
 
 /// Whether one space and then an amount follow, as after the symbol of "€ 5,50": digits that
 /// do not run into a dash, which would make them a range.
-fn spaced_amount_follows(chars: &std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+fn spaced_amount_follows(chars: &std::iter::Peekable<impl Iterator<Item = char> + Clone>) -> bool {
     let mut ahead = chars.clone();
     ahead.next().is_some_and(char::is_whitespace)
         && ahead.clone().next().is_some_and(|c| c.is_ascii_digit())
@@ -1286,17 +1319,118 @@ fn is_single_quote(c: char) -> bool {
 /// Then each word goes to the `rules`, and `@` and `+` are spelled out only in the words no rule
 /// claimed, since the email and phone rules read them.
 pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
-    let per = (lang == Lang::Ja && rules.has("numbers")).then(|| japanese_per(input)).flatten();
-    let input = per.as_deref().unwrap_or(input);
-    let units = (lang == Lang::Ja && rules.has("numbers")).then(|| japanese_units(input)).flatten();
-    let input = units.as_deref().unwrap_or(input);
+    normalize_impl(input, lang, rules, None)
+}
+
+type SourceSpan = std::ops::Range<usize>;
+
+fn source_words(text: &str) -> impl Iterator<Item = SourceSpan> + '_ {
+    text.split_whitespace().map(|word| {
+        let start = word.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + word.len()
+    })
+}
+
+// Japanese substitutions run before the character pass. Keep one origin per byte
+// until both passes have finished so their UTF-8 offsets remain directly usable.
+fn normalize_impl(
+    input: &str,
+    lang: Lang,
+    rules: Rules,
+    mut spans: Option<&mut Vec<SourceSpan>>,
+) -> String {
+    let mut origins = spans.as_ref().map(|_| {
+        let mut map = vec![0..0; input.len()];
+        for range in source_words(input) {
+            map[range.clone()].fill(range);
+        }
+        map
+    });
+    let mut prepared = None;
+    if lang == Lang::Ja && rules.has("numbers") {
+        for pass in [japanese_per, japanese_units] {
+            let mut edits = Vec::new();
+            let text = prepared.as_deref().unwrap_or(input);
+            if let Some(updated) = pass(text, origins.as_ref().map(|_| &mut edits)) {
+                if let Some(map) = &mut origins {
+                    for (range, len) in edits.into_iter().rev() {
+                        let source = map[range.start].start..map[range.end - 1].end;
+                        map.splice(range, std::iter::repeat_n(source, len));
+                    }
+                }
+                prepared = Some(updated);
+            }
+        }
+    }
+    let input = prepared.as_deref().unwrap_or(input);
+    let (mut text, sources) = if let Some(map) = origins {
+        let chars: Vec<_> = input.chars().collect();
+        let origins: Vec<_> = input.char_indices().map(|(i, _)| map[i].clone()).collect();
+        character_pass(chars.iter().copied(), lang, rules, &origins)
+    } else {
+        character_pass(input.chars(), lang, rules, &[])
+    };
+    // A bracket, semicolon or colon that ends the text became a comma above. Drop it, so the
+    // text ends on its last word and the prompt closes it with a full stop: a text left ending on
+    // a comma can keep the model talking after it.
+    if text.ends_with(',') {
+        text.pop();
+        text.truncate(text.trim_end().len());
+    }
+    let text = rewrite::rewrite_text(
+        &text,
+        lang,
+        rules,
+        |w| spell_symbols(w, lang, rules),
+        |range, read| {
+            if let Some(spans) = spans.as_deref_mut()
+                && !text.is_empty()
+            {
+                let source = sources[range.start].start..sources[range.end - 1].end;
+                let count = read.split_whitespace().count();
+                spans.extend(std::iter::repeat_n(source, count));
+            }
+        },
+    );
+    let text = strip_closing_quote(&text);
+    if lang != Lang::Ja {
+        return text.to_owned();
+    }
+    // Conversion needs the entire utterance (e.g. a preceding "#" keeps a
+    // number in ASCII), and preserves the whitespace between rewrite words.
+    let converted = rules.has("numbers").then(|| kanji_numbers(text));
+    let mut result = space_chars(converted.as_deref().unwrap_or(text), spans.as_deref_mut());
+    if result.chars().last().is_some_and(char::is_alphanumeric) {
+        if let Some(spans) = spans
+            && let Some(last) = spans.last().cloned()
+        {
+            spans.push(last);
+        }
+        result.push_str(" 。");
+    }
+    result
+}
+
+fn character_pass(
+    input: impl Iterator<Item = char> + Clone,
+    lang: Lang,
+    rules: Rules,
+    origins: &[SourceSpan],
+) -> (String, Vec<SourceSpan>) {
     let mut res = StringAppender::new();
-    let mut chars = input.chars().peekable();
+    let mut chars = input.peekable();
+    let mut output_origins = Vec::new();
     let mut prev = None;
     // Where the digits of a French number joined across a thousands space end, so that a further
     // group joins too: "1 000 000".
     let mut grouped = 0;
     while let Some(c) = chars.next() {
+        // With tracking enabled the input is a slice iterator with an exact length.
+        let before = chars.size_hint().0;
+        // A trailing separator can be replaced in place, e.g. "250 €".
+        let old_len =
+            res.buffer.len() - usize::from(!origins.is_empty() && res.last_is_whitespace());
+        let mut attached_comma = false;
         match c {
             c if is_double_quote(c) => res.push('"'),
             c if is_single_quote(c) => res.push('\''),
@@ -1532,6 +1666,7 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
             }
             ';' | ':' | '(' | ')' => {
                 res.pop_whitespace();
+                attached_comma = !res.buffer.is_empty();
                 res.push(',');
                 res.push_whitespace();
             }
@@ -1543,29 +1678,45 @@ pub fn normalize_text(input: &str, lang: Lang, rules: Rules) -> String {
                 }
             }
         }
+        if !origins.is_empty() {
+            let start = origins.len() - before - 1;
+            let end = origins.len() - chars.size_hint().0;
+            let mut source = origins[start].clone();
+            for next in &origins[start + 1..end] {
+                source.end = source.end.max(next.end);
+            }
+            output_origins.truncate(old_len.min(res.buffer.len()));
+            output_origins.resize(res.buffer.len(), source);
+            // A replacement comma attaches to the preceding word, even when
+            // the opening bracket was part of the following source token.
+            if attached_comma && res.buffer.len() >= 3 {
+                let comma = res.buffer.len() - 2;
+                output_origins[comma] = output_origins[comma - 1].clone();
+            }
+        }
         prev = Some(c);
     }
-    // A bracket, semicolon or colon that ends the text became a comma above. Drop it, so the
-    // text ends on its last word and the prompt closes it with a full stop: a text left ending on
-    // a comma can keep the model talking after it.
-    let mut text = res.into_string();
-    if text.ends_with(',') {
-        text.pop();
-        text.truncate(text.trim_end().len());
+    let mut sources = Vec::new();
+    if !origins.is_empty() {
+        let mut current: Option<SourceSpan> = None;
+        for (c, source) in res.buffer.iter().zip(output_origins) {
+            if c.is_whitespace() {
+                sources.extend(current.take());
+            } else if let Some(span) = &mut current {
+                span.end = span.end.max(source.end);
+            } else {
+                current = Some(source);
+            }
+        }
+        sources.extend(current);
     }
-    let text = rewrite::rewrite_text(&text, lang, rules, |w| spell_symbols(w, lang, rules));
-    let text = strip_closing_quote(&text);
-    match lang {
-        Lang::Ja if rules.has("numbers") => space_chars(&kanji_numbers(text)),
-        Lang::Ja => space_chars(text),
-        _ => text.to_string(),
-    }
+    (res.into_string(), sources)
 }
 
 /// Japanese units after a number read as they are said: "160 km" and "90kg" as キロ, "35 mm" as
 /// ミリ, "5 cm" as センチ. The unit written out in katakana, キロメートル, stays as written, and a
 /// unit with a power, "mm2", is left to the area rule.
-fn japanese_units(text: &str) -> Option<String> {
+fn japanese_units(text: &str, mut edits: Option<&mut Vec<(SourceSpan, usize)>>) -> Option<String> {
     const UNITS: &[(&str, &str)] =
         &[("km", "キロ"), ("kg", "キロ"), ("mm", "ミリ"), ("cm", "センチ")];
     let mut out = String::with_capacity(text.len());
@@ -1579,6 +1730,14 @@ fn japanese_units(text: &str) -> Option<String> {
         });
         match unit {
             Some((u, read)) if after_digit && !out.ends_with(|c: char| c.is_ascii_alphabetic()) => {
+                if let Some(edits) = edits.as_deref_mut() {
+                    let start = text.len() - rest.len();
+                    let spaces = out.len() - out.trim_end_matches(' ').len();
+                    if spaces > 0 {
+                        edits.push((start - spaces..start, 0));
+                    }
+                    edits.push((start..start + u.len(), read.len()));
+                }
                 out.truncate(out.trim_end_matches(' ').len());
                 out.push_str(read);
                 rest = &rest[u.len()..];
@@ -1669,7 +1828,7 @@ fn kanji(n: u64) -> String {
 /// Japanese speeds and rates read with 毎, "per": "12.8 km/秒" becomes "12.8 キロ毎秒",
 /// "8マイル/時" "8マイル毎時". A slash between a unit of length and one of time, with spaces or
 /// without; `None` when there is none.
-fn japanese_per(text: &str) -> Option<String> {
+fn japanese_per(text: &str, mut edits: Option<&mut Vec<(SourceSpan, usize)>>) -> Option<String> {
     const UNITS: &[(&str, &str)] = &[
         ("km", "キロ"),
         ("cm", "センチ"),
@@ -1717,6 +1876,8 @@ fn japanese_per(text: &str) -> Option<String> {
         match (unit, time) {
             (Some((u, uread)), Some((t, tread))) => {
                 out.push_str(&left[..left.len() - u.len()]);
+                let start = text.len() - rest.len() + left.len() - u.len();
+                let old_len = out.len();
                 if out.ends_with(|c: char| c.is_ascii_digit()) {
                     out.push(' ');
                 }
@@ -1724,6 +1885,9 @@ fn japanese_per(text: &str) -> Option<String> {
                 out.push('毎');
                 out.push_str(tread);
                 rest = &right[t.len()..];
+                if let Some(edits) = edits.as_deref_mut() {
+                    edits.push((start..text.len() - rest.len(), out.len() - old_len));
+                }
                 changed = true;
             }
             _ => {
@@ -1748,15 +1912,19 @@ fn korean_topic_particle(before: Option<&char>) -> &'static str {
     if consonant { "은" } else { "는" }
 }
 
-/// Japanese as the checkpoints were trained on it: one space between characters, with runs of
-/// ASCII letters and digits kept whole, and a `。` after a text that ends on a character, spaced
-/// like the rest.
-fn space_chars(text: &str) -> String {
+/// Space Japanese characters, keeping ASCII runs together. Each emitted
+/// piece inherits the range of the rewrite word containing it.
+fn space_chars(text: &str, mut spans: Option<&mut Vec<SourceSpan>>) -> String {
     let mut out = String::new();
-    let mut run = false;
+    let sources = spans.as_deref_mut().map(std::mem::take);
     let chars: Vec<char> = text.chars().collect();
+    let mut run = false;
+    let mut word = 0;
     for (i, &c) in chars.iter().enumerate() {
         if c.is_whitespace() {
+            if i > 0 && !chars[i - 1].is_whitespace() {
+                word += 1;
+            }
             run = false;
             continue;
         }
@@ -1766,14 +1934,16 @@ fn space_chars(text: &str) -> String {
                 || (matches!(c, '.' | ',')
                     && chars.get(i.wrapping_sub(1)).is_some_and(char::is_ascii_digit)
                     && chars.get(i + 1).is_some_and(char::is_ascii_digit)));
-        if !joins && !out.is_empty() {
-            out.push(' ');
+        if !joins {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            if let (Some(sources), Some(spans)) = (&sources, spans.as_deref_mut()) {
+                spans.push(sources[word].clone());
+            }
         }
         out.push(c);
         run = joins || c.is_ascii_alphanumeric();
-    }
-    if out.chars().last().is_some_and(char::is_alphanumeric) {
-        out.push_str(" 。");
     }
     out
 }
@@ -2037,6 +2207,10 @@ mod tests {
             ),
         ];
         for (input, expected) in cases {
+            let tracked = Normalize::for_lang(Lang::En).apply_with_spans(input);
+            assert_eq!(&tracked.text, expected);
+            assert_eq!(tracked.words.len(), expected.split_whitespace().count());
+            assert!(tracked.words.iter().all(|w| !input[w.source.clone()].is_empty()));
             assert_eq!(
                 &normalize_text(input, Lang::En, Rules::DEFAULT),
                 expected,
@@ -2534,6 +2708,130 @@ mod tests {
         let en = Normalize::for_lang(Lang::En);
         assert_eq!(en.apply("I paid 1500."), "I paid 1 thousand 500.");
         assert_eq!(en.with_rules(Rules::NONE).apply("I paid 1500."), "I paid 1500.");
+    }
+
+    #[test]
+    fn opening_parenthesis_does_not_extend_the_previous_word() {
+        let input = "Hello (world) today";
+        let result = Normalize::for_lang(Lang::En).apply_with_spans(input);
+        assert_eq!(
+            result.words.iter().map(|w| &input[w.source.clone()]).collect::<Vec<_>>(),
+            ["Hello", "(world)", "today"]
+        );
+    }
+
+    #[test]
+    fn japanese_numbers_keep_their_utterance_context_in_spans() {
+        let input = "# 12 猫 12 犬";
+        let norm = Normalize::for_lang(Lang::Ja);
+        let result = norm.apply_with_spans(input);
+        assert_eq!(result.text, norm.apply(input));
+        assert_eq!(result.text, "# 12 猫 十 二 犬 。");
+        assert_eq!(
+            result.words.iter().map(|w| &input[w.source.clone()]).collect::<Vec<_>>(),
+            ["#", "12", "猫", "12", "12", "犬", "犬"]
+        );
+    }
+
+    #[test]
+    fn japanese_stop_belongs_only_to_the_last_word() {
+        let input = "猫 犬";
+        let result = Normalize::for_lang(Lang::Ja).apply_with_spans(input);
+        assert_eq!(result.text, "猫 犬 。");
+        assert_eq!(
+            result.words.iter().map(|w| &input[w.source.clone()]).collect::<Vec<_>>(),
+            ["猫", "犬", "犬"]
+        );
+    }
+
+    /// `apply_with_spans` runs the same pass as `apply`, tracking where each word came from;
+    /// tracking must never change a reading. Every language reads every one of these, the
+    /// rules' hard cases and other scripts included, and gets the text `apply` gives.
+    #[test]
+    fn spans_never_change_the_normalized_text() {
+        let inputs = [
+            "The cost—$2 million today.",
+            "We raised $2 million, then €3bn and -$500.",
+            "Call +44 20 7946 0958 or email a.b@example.com, see https://example.org/a?b=1.",
+            "Meet at 3:30 PM on 12/03/2024, room 4B, 20-25 people, 1445-1450.",
+            "report_final_v3.pdf, AB-4471-Z, ending in 4471, and/or c/o km/h 5 mg/kg.",
+            "Lt Col Smith said sooooo many things... really?!",
+            "40 000 personnes, le 1.er et le 3.er; 8-10 Uhr; 1,5 % und 2.000,50 €.",
+            "Hello (world) today. Hello!World again.",
+            "H₂O, x², α and β; a=b; 1 + 1 = 2 @ home #1.",
+            "17:45, 07.05.2024 kl. 08.30, 1 000 000 kr.",
+            "猫 犬 # 12 猫 12 犬 160 km 次 km / h 3.5kg 8時",
+            "고속도로 3km, 100원, 답=정답.",
+            "आज 12,34,567 रुपये, ₹500.",
+            "خرجنا في 2024 مع 15 شخصا.",
+            "Dziś 21 osób, 3,5 zł; Tänään 1 500 €.",
+            "",
+            "   ",
+        ];
+        for &lang in Lang::ALL {
+            let norm = Normalize::for_lang(lang);
+            for input in inputs {
+                assert_eq!(
+                    norm.apply_with_spans(input).text,
+                    norm.apply(input),
+                    "{lang:?}: {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn character_rewrites_preserve_following_word_offsets() {
+        for (lang, input, expected) in [
+            (Lang::Fr, "250 € puis", "250 €"),
+            (Lang::Ja, "160 km 次", "160 km"),
+            (Lang::Ja, "km / h 次", "km / h"),
+        ] {
+            let norm = Normalize::for_lang(lang);
+            let result = norm.apply_with_spans(input);
+            assert_eq!(result.text, norm.apply(input));
+            assert_eq!(result.words.len(), result.text.split_whitespace().count());
+            assert_eq!(&input[result.words[0].source.clone()], expected);
+            assert_eq!(
+                &input[result.words.last().unwrap().source.clone()],
+                input.split_whitespace().last().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn contextual_spans_follow_consumed_words() {
+        let input = "We raised $2 million, then €3bn.";
+        let result = Normalize::for_lang(Lang::En).apply_with_spans(input);
+        assert_eq!(result.text, "We raised 2 million dollars, then 3 billion euros.");
+        assert_eq!(
+            result.words.iter().map(|w| &input[w.source.clone()]).collect::<Vec<_>>(),
+            [
+                "We",
+                "raised",
+                "$2 million,",
+                "$2 million,",
+                "$2 million,",
+                "then",
+                "€3bn.",
+                "€3bn.",
+                "€3bn."
+            ]
+        );
+    }
+
+    #[test]
+    fn normalized_expansion_words_keep_the_source_word_span() {
+        let source = "We paid 1500 apples.";
+        let normalized = Normalize::for_lang(Lang::En).apply_with_spans(source);
+        assert_eq!(normalized.text, "We paid 1 thousand 500 apples.");
+        let expanded: Vec<_> = normalized
+            .words
+            .iter()
+            .filter(|w| ["1", "thousand", "500"].contains(&w.word.as_str()))
+            .collect();
+        assert_eq!(expanded.len(), 3);
+        assert!(expanded.iter().all(|w| &source[w.source.clone()] == "1500"));
     }
 
     #[test]
