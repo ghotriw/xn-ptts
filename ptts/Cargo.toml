@@ -13,6 +13,8 @@ license.workspace = true
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
+# Whether two output paths are one file, hard links and case-blind filesystems included.
+same-file = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 hf-hub = { workspace = true, optional = true }
 tracing-chrome = { workspace = true, optional = true }
@@ -73,7 +75,7 @@ default = []
 # Downloads `hf://` checkpoints from the Hugging Face Hub in `Checkpoint::locate`.
 hub = ["dep:hf-hub"]
 # Installable command; the library stays free of download and CLI dependencies by default.
-cli = ["hf", "audio", "hub", "dep:anyhow", "dep:clap", "dep:tracing-chrome", "dep:tracing-subscriber", "dep:libc"]
+cli = ["hf", "audio", "hub", "dep:anyhow", "dep:clap", "dep:tracing-chrome", "dep:tracing-subscriber", "dep:libc", "dep:same-file"]
 cuda = ["xn/cuda", "dep:half"]
 vulkan = ["xn/vulkan"]
 metal = ["xn/metal", "dep:half"]

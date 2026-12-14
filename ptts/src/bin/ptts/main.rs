@@ -28,6 +28,20 @@ struct Args {
     #[arg(short, long, default_value = "out.wav")]
     output: std::path::PathBuf,
 
+    /// Write original-text word intervals (seconds) to a JSON file.
+    #[arg(long, value_name = "FILE")]
+    word_timestamps: Option<std::path::PathBuf>,
+
+    /// Flow-LM attention head to read word timestamps from, such as `L6H0`, in place of the
+    /// one known for the checkpoint.
+    #[arg(long, value_name = "HEAD", requires = "word_timestamps")]
+    alignment_head: Option<ptts::alignment::AlignmentHead>,
+
+    /// Seconds added to every word timestamp before boundaries are moved out of pauses, in
+    /// place of the checkpoint's own shift.
+    #[arg(long, value_name = "SECONDS", requires = "word_timestamps", allow_hyphen_values = true)]
+    alignment_shift: Option<f64>,
+
     /// Voice: a voice of the checkpoint or of the voice catalog, by name or catalog voice ID, a
     /// path to a voice `.safetensors`, or a path to a ~10s audio file to clone. Defaults to the
     /// checkpoint's `default` voice, or its first bundled voice by name.
@@ -194,7 +208,13 @@ fn main() -> Result<()> {
     checkpoint.register_voices(&mut tts);
     tracing::info!(device = %tts.device_name(), voices = ?tts.voices(), languages = ?tts.languages(), "model loaded");
 
-    let mut opts = SpeechOptions::default();
+    let mut opts = SpeechOptions {
+        word_timestamps: args.word_timestamps.is_some(),
+        alignment_head: args.alignment_head,
+        alignment_shift_s: args.alignment_shift,
+        ..Default::default()
+    };
+    ensure_separate_outputs(args.word_timestamps.as_deref(), &args.output)?;
     match &voice {
         VoiceArg::Default => {}
         VoiceArg::Bundled(name) => {
@@ -226,7 +246,7 @@ fn main() -> Result<()> {
 
     tracing::info!("generating");
     let start = std::time::Instant::now();
-    let stream = match args.rng_values.as_ref() {
+    let mut stream = match args.rng_values.as_ref() {
         None => tts.stream_with(text, &opts)?,
         Some(path) => {
             let values: Vec<f32> = serde_json::from_str(&std::fs::read_to_string(path)?)?;
@@ -238,7 +258,7 @@ fn main() -> Result<()> {
     let sample_rate = stream.sample_rate();
     let mut pcm = Vec::new();
     let mut first_chunk_ms = None;
-    for chunk in stream {
+    for chunk in &mut stream {
         pcm.extend_from_slice(&chunk?);
         first_chunk_ms.get_or_insert_with(|| start.elapsed().as_secs_f64() * 1000.0);
     }
@@ -256,6 +276,14 @@ fn main() -> Result<()> {
     }
 
     ptts::wav::write_wav_file(&args.output, &pcm, sample_rate)?;
+    if let Some(path) = &args.word_timestamps {
+        // Again, now that the WAV exists: `out.wav` and `OUT.wav` are only known to be one
+        // file once there is a file.
+        ensure_separate_outputs(Some(path), &args.output)?;
+        let words = stream.take_word_timestamps();
+        std::fs::write(path, serde_json::to_vec_pretty(&words)?)?;
+        tracing::info!("wrote {} timestamps to {}", words.len(), path.display());
+    }
     tracing::info!("wrote {}", args.output.display());
     Ok(())
 }
@@ -320,6 +348,42 @@ fn peak_rss_mb() -> Option<f64> {
     None
 }
 
+/// Refuse to write the timestamps over the audio.
+fn ensure_separate_outputs(
+    words: Option<&std::path::Path>,
+    wav: &std::path::Path,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !words.is_some_and(|words| same_file(words, wav)),
+        "use separate WAV and JSON paths"
+    );
+    Ok(())
+}
+
+/// Whether two paths name one file, which need not exist yet: `out.wav` and `./out.wav` do.
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    // Two files that exist are compared as the filesystem knows them: links of either kind,
+    // and names it takes for one. An error means at least one is not there yet.
+    // Only regular files: the comparison opens both, and opening a pipe waits for its other end.
+    let regular = |path| std::fs::metadata(path).is_ok_and(|m| m.is_file());
+    if regular(a) && regular(b) && matches!(same_file::is_same_file(a, b), Ok(true)) {
+        return true;
+    }
+    fn resolved(path: &std::path::Path) -> std::path::PathBuf {
+        // A file that exists, else its folder, which exists for any path that can be written.
+        if let Ok(path) = path.canonicalize() {
+            return path;
+        }
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = parent.unwrap_or(std::path::Path::new("."));
+        match (parent.canonicalize(), path.file_name()) {
+            (Ok(parent), Some(name)) => parent.join(name),
+            _ => path.to_owned(),
+        }
+    }
+    resolved(a) == resolved(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +403,50 @@ mod tests {
         assert_eq!(args.voice_catalog, ptts::voice_catalog::DEFAULT_VOICE_CATALOG);
         assert!(Args::try_parse_from(["ptts", "hello"]).is_err());
         assert!(Args::try_parse_from(["ptts", "--lang", "en"]).is_err());
+    }
+
+    #[test]
+    fn two_spellings_of_one_path_are_the_same_file() {
+        let same = |a: &str, b: &str| same_file(a.as_ref(), b.as_ref());
+        assert!(same("out.wav", "./out.wav"));
+        assert!(same(
+            "out.wav",
+            &std::env::current_dir().unwrap().join("out.wav").to_string_lossy()
+        ));
+        assert!(same("src/../out.wav", "out.wav"));
+        assert!(!same("out.wav", "out.json"));
+        assert!(!same("src/out.wav", "out.wav"));
+    }
+
+    #[test]
+    fn links_and_names_the_filesystem_takes_for_one_file_are_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("ptts-same-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (wav, link, upper) = (dir.join("out.wav"), dir.join("out.json"), dir.join("OUT.WAV"));
+        std::fs::write(&wav, b"RIFF").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::fs::hard_link(&wav, &link).unwrap();
+        let linked = same_file(&wav, &link);
+        // One file only where the filesystem ignores case, as macOS's does by default.
+        let (cased, ignores_case) = (same_file(&wav, &upper), upper.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(linked, "hard link");
+        assert_eq!(cased, ignores_case, "other case");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn checking_a_pipe_does_not_open_it() {
+        let pipe = std::env::temp_dir().join(format!("ptts-pipe-{}", std::process::id()));
+        let _ = std::fs::remove_file(&pipe);
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = pipe.clone();
+        std::thread::spawn(move || tx.send(same_file(&path, "out.wav".as_ref())));
+        // Opening a pipe waits for its other end, which here never comes.
+        let same = rx.recv_timeout(std::time::Duration::from_secs(5));
+        std::fs::remove_file(&pipe).unwrap();
+        assert_eq!(same, Ok(false));
     }
 
     #[test]

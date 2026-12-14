@@ -71,6 +71,16 @@ Use `--voice <name>` for a bundled voice or one of a voice catalog, or `--voice 
 
 To change the speaking rate, set the `duration_delta` condition: `--condition duration_delta=-0.3` speaks faster, `--condition duration_delta=0.3` slower, and 0 is the default. Small values work best; large ones make speech less reliable.
 
+## Word timestamps
+
+With a build from this revision, add `--word-timestamps FILE` to write a JSON array alongside the WAV:
+
+```sh
+ptts --device cpu --lang en --word-timestamps words.json -o speech.wav "Hello world."
+```
+
+Each object has `word` (original text), `start` and `end` (seconds from the start of the WAV). These are estimates from the model's attention. A rewrite such as `$2 million` can produce one interval for the entire phrase. A chunk that reaches its frame limit without an end-of-speech signal produces audio but no intervals, and neither does the rest of a word it cuts off. Japanese gets one interval for each run of text without spaces, often the whole text, not one per word. Metal builds support the same option with `--device metal --quant f32`. On CUDA, a generation with timestamps runs without CUDA graphs, since a recorded step cannot read the attention, so each frame takes longer. A model with no known alignment head (no `alignment` in its `config.json` and not a published checkpoint) fails the request unless `--alignment-head` names one; text that cannot be mapped back to its words is still spoken, without timestamps, and a warning is logged.
+
 ## Build from source
 
 From the repository root:
