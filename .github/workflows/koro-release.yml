@@ -37,12 +37,16 @@ jobs:
   release:
     name: Build and publish the Koro framework
     if: github.repository == 'ghotriw/xn-ptts' && github.ref == 'refs/heads/koro-integration'
-    runs-on: macos-15
+    # xcode-27, not macos-15: a hosted pool whose jobs start in seconds where macos-15's queue for
+    # hours or never ("not acquired by Runner of type hosted").
+    runs-on: xcode-27
     timeout-minutes: 90
     permissions:
       contents: write
     env:
       MACOSX_DEPLOYMENT_TARGET: '15.0'
+      # Koro ships on iOS and macOS only: no visionOS slices.
+      PHONON_APPLE_TARGETS: aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin aarch64-apple-ios-macabi
       IPHONEOS_DEPLOYMENT_TARGET: '18.0'
     steps:
       - uses: actions/checkout@v7
@@ -51,7 +55,7 @@ jobs:
           fetch-tags: true
       - uses: ./.github/actions/setup-rust
         with:
-          targets: aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-ios-macabi aarch64-apple-visionos aarch64-apple-visionos-sim
+          targets: aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-ios-macabi
           cache-key: koro-release
           audio-deps: 'false'
 
