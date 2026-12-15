@@ -17,8 +17,8 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "PhononCore",
-            url: "https://github.com/ghotriw/xn-ptts/releases/download/v0.8.5-koro.2/PhononCore.xcframework.zip",
-            checksum: "e3c6b641e1d07259859fcbb1596f09bc8a378a37ebb318a7feb6214c77346712"
+            url: "https://github.com/ghotriw/xn-ptts/releases/download/v0.9.0-koro.1/PhononCore.xcframework.zip",
+            checksum: "77bf44e4bdbdd7946515b5799d03bf0f349c014b005a09b575b4f646f0ab9ae5"
         ),
         .target(
             name: "PhononTTS",
