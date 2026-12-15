@@ -541,7 +541,7 @@ impl TimestampPlan {
         }
         let normalized = normalize.apply_with_spans(text);
         let mut planned =
-            plan::chunks(tokenizer, &normalized.text, Normalize::OFF, group, frame_rate)
+            plan::chunks_of_normalized(tokenizer, &normalized.text, normalize, group, frame_rate)
                 .map_err(|e| e.to_string())?;
         let mapping = sentence_sources(&normalized, planned.iter().map(|c| c.text.as_str()))?;
         for (chunk, sources) in planned.iter_mut().zip(mapping) {
@@ -718,6 +718,43 @@ fn emit_words(
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
+
+    /// One token per character, a space being a `▁` of its own, as SentencePiece's can be.
+    struct Chars;
+
+    impl crate::Tokenizer for Chars {
+        fn alignment_pieces(&self, prompt: &str, _ids: &[u32]) -> crate::Result<Vec<String>> {
+            Ok(prompt
+                .chars()
+                .enumerate()
+                .map(|(i, c)| match (i, c) {
+                    (_, ' ') => "▁".to_string(),
+                    (0, c) => format!("▁{c}"),
+                    (_, c) => c.to_string(),
+                })
+                .collect())
+        }
+
+        fn encode(&self, text: &str) -> xn::Result<Vec<u32>> {
+            Ok(text.chars().map(|c| c as u32).collect())
+        }
+
+        fn decode(&self, tokens: &[u32]) -> xn::Result<String> {
+            Ok(tokens.iter().filter_map(|&t| char::from_u32(t)).collect())
+        }
+    }
+
+    #[test]
+    fn timestamp_chunks_split_with_the_languages_abbreviations() {
+        let text = "Thank Mrs. Patterson at 6 a.m. tomorrow. Then leave.";
+        let en = Normalize::for_lang(crate::preprocess::Lang::En);
+        // With a one-token budget, every detected sentence gets its own chunk.
+        let (chunks, _) = TimestampPlan::new(&Chars, text, en, 1, 200, 12.5).unwrap();
+        let texts: Vec<_> = chunks.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, ["Thank Mrs. Patterson at 6 a.m. tomorrow.", "Then leave."]);
+        let plain = plan::chunks(&Chars, text, en, 1, 12.5).unwrap();
+        assert_eq!(plain.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), texts);
+    }
 
     #[test]
     fn contextual_rewrite_merges_overlapping_sources_across_chunks() {

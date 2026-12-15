@@ -191,8 +191,19 @@ pub fn chunks(
     max_tokens: usize,
     frame_rate: f64,
 ) -> Result<Vec<Chunk>> {
-    let text = normalize.apply(text);
-    let chunks = split_sentences(tokenizer, &text, max_tokens, normalize)?
+    chunks_of_normalized(tokenizer, &normalize.apply(text), normalize, max_tokens, frame_rate)
+}
+
+/// [`chunks`] for `text` that `normalize` has already normalized: it is split with that
+/// language's abbreviations, but not normalized again.
+pub(crate) fn chunks_of_normalized(
+    tokenizer: &dyn Tokenizer,
+    text: &str,
+    normalize: Normalize,
+    max_tokens: usize,
+    frame_rate: f64,
+) -> Result<Vec<Chunk>> {
+    let chunks = split_sentences(tokenizer, text, max_tokens, normalize)?
         .into_iter()
         .map(|text| Chunk::new(text, tokenizer, frame_rate))
         .collect::<Result<Vec<_>>>()?;
