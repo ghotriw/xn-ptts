@@ -17,14 +17,14 @@ let package = Package(
     targets: [
         .binaryTarget(
             name: "PhononCore",
-            url: "https://github.com/ghotriw/xn-ptts/releases/download/v0.9.0-koro.1/PhononCore.xcframework.zip",
-            checksum: "77bf44e4bdbdd7946515b5799d03bf0f349c014b005a09b575b4f646f0ab9ae5"
+            url: "https://github.com/ghotriw/xn-ptts/releases/download/v0.9.0-koro.2/PhononCore.xcframework.zip",
+            checksum: "49f4f3d3d2274acc6bf7728dc2e76bbe98f083e299ba80038c67352d0a5e0fcd"
         ),
         .target(
             name: "PhononTTS",
             dependencies: ["PhononCore"],
             path: "ios/PhononTTS/Sources/PhononTTS",
-            swiftSettings: [.define("PTTS_WORD_TIMESTAMPS")],
+            swiftSettings: [.define("PTTS_WORD_TIMESTAMPS"), .define("PTTS_GROUP_END")],
             linkerSettings: [
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
