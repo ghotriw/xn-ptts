@@ -211,11 +211,14 @@ public final class Phonon: @unchecked Sendable {
     private final class Sink: @unchecked Sendable {
         let onAudio: ([Float]) -> Void
         let onWord: (@Sendable (SpeechWordTimestamp) -> Void)?
+        let onGroupEnd: (@Sendable (Range<Int>) -> Bool)?
         let stop = Atomic<Bool>(false)
         init(
             _ onAudio: @escaping ([Float]) -> Void,
-            onWord: (@Sendable (SpeechWordTimestamp) -> Void)? = nil
+            onWord: (@Sendable (SpeechWordTimestamp) -> Void)?,
+            onGroupEnd: (@Sendable (Range<Int>) -> Bool)?
         ) {
+            self.onGroupEnd = onGroupEnd
             self.onAudio = onAudio
             self.onWord = onWord
         }
@@ -244,14 +247,31 @@ public final class Phonon: @unchecked Sendable {
     ) async throws -> SpeechStats {
         try await speakImpl(text, onAudio: onAudio, onWord: onWord)
     }
+
+    #if PTTS_GROUP_END
+    /// Reports contiguous byte ranges in text.utf8 after each group's audio and
+    /// available words. Shared source words delay completion until their last
+    /// chunk. Without a source map only the full range is reported.
+    /// Return false to stop successfully and resume later at range.upperBound.
+    @discardableResult
+    public func speakWithWordTimestamps(
+        _ text: String,
+        onAudio: @escaping @Sendable ([Float]) -> Void,
+        onWord: @escaping @Sendable (SpeechWordTimestamp) -> Void,
+        onGroupEnd: @escaping @Sendable (Range<Int>) -> Bool
+    ) async throws -> SpeechStats {
+        try await speakImpl(text, onAudio: onAudio, onWord: onWord, onGroupEnd: onGroupEnd)
+    }
+    #endif
     #endif
 
     private func speakImpl(
         _ text: String,
         onAudio: @escaping @Sendable ([Float]) -> Void,
-        onWord: (@Sendable (SpeechWordTimestamp) -> Void)?
+        onWord: (@Sendable (SpeechWordTimestamp) -> Void)?,
+        onGroupEnd: (@Sendable (Range<Int>) -> Bool)? = nil
     ) async throws -> SpeechStats {
-        let sink = Sink(onAudio, onWord: onWord)
+        let sink = Sink(onAudio, onWord: onWord, onGroupEnd: onGroupEnd)
         let box = Unmanaged.passRetained(sink)
         defer { box.release() }
         let (h, raw) = (Pointer(p: handle), Pointer(p: UnsafeMutableRawPointer(box.toOpaque())))
@@ -270,15 +290,26 @@ public final class Phonon: @unchecked Sendable {
                     }
                     #if PTTS_WORD_TIMESTAMPS
                     if sink.onWord != nil {
-                        return ptts_speak_with_words(
-                            h.p, t, audioCallback, { word, start, end, user in
-                                guard let word, let user else { return }
-                                let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
-                                sink.onWord?(SpeechWordTimestamp(
-                                    text: String(cString: word), start: start, end: end
-                                ))
-                            }, raw.p, &r
-                        )
+                        let wordCallback: PttsWordTimestampFn = { word, start, end, user in
+                            guard let word, let user else { return }
+                            let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
+                            sink.onWord?(SpeechWordTimestamp(
+                                text: String(cString: word), start: start, end: end
+                            ))
+                        }
+                        #if PTTS_GROUP_END
+                        if sink.onGroupEnd != nil {
+                            return ptts_speak_with_groups(
+                                h.p, t, audioCallback, wordCallback, { start, end, user in
+                                    guard let user else { return false }
+                                    let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
+                                    guard !sink.stop.load(ordering: .relaxed) else { return false }
+                                    return sink.onGroupEnd?(start..<end) ?? false
+                                }, raw.p, &r
+                            )
+                        }
+                        #endif
+                        return ptts_speak_with_words(h.p, t, audioCallback, wordCallback, raw.p, &r)
                     }
                     #endif
                     return ptts_speak(h.p, t, audioCallback, raw.p, &r)

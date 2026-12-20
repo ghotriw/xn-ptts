@@ -237,7 +237,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, None)
+        self.speak_impl(text, sink, None, None)
     }
 
     /// Speak and emit original-text word spans with their audio times. The bundle must have
@@ -248,12 +248,22 @@ impl Engine {
         sink: &mut dyn FnMut(&[f32]) -> bool,
         word_sink: &mut dyn FnMut(&str, f64, f64),
     ) -> Result<PttsResult, String> {
+        self.speak_with_groups(text, sink, word_sink, &mut |_, _| true)
+    }
+
+    pub fn speak_with_groups(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        word_sink: &mut crate::WordSink<'_>,
+        group_sink: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<PttsResult, String> {
         if !self.phonon.has_alignment_output() || self.alignment_shift.is_none() {
             return Err(
                 "this bundle has no alignment head and shift; export it with --alignment".into()
             );
         }
-        self.speak_impl(text, sink, Some(word_sink))
+        self.speak_impl(text, sink, Some(word_sink), Some(group_sink))
     }
 
     fn speak_impl(
@@ -261,6 +271,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
         mut word_sink: Option<&mut crate::WordSink<'_>>,
+        mut group_sink: Option<&mut dyn FnMut(usize, usize) -> bool>,
     ) -> Result<PttsResult, String> {
         let start = std::time::Instant::now();
         let (chunks, mut plan) = self.plan(text, word_sink.is_some())?;
@@ -269,7 +280,12 @@ impl Engine {
         let mut pcm_buf = Vec::new();
         // What has been heard so far, for moving word boundaries out of pauses.
         let mut envelope = ptts::alignment::SpeechEnvelope::new(SAMPLE_RATE as u32);
-        for chunk in chunks {
+        // Keep boundaries even if alignment fails mid-stream. Without a source
+        // map only the end of the entire input is safe to report.
+        let ends = plan.as_ref().map(TimestampPlan::group_ends);
+        let count = chunks.len();
+        let mut start_byte = 0;
+        for (i, chunk) in chunks.into_iter().enumerate() {
             let (tokens, budget) = (&chunk.tokens, chunk.frame_budget);
             let mut rows: Vec<Vec<f32>> = Vec::new();
             let sample_offset = samples;
@@ -324,6 +340,15 @@ impl Engine {
             if t.stopped {
                 break;
             }
+            if let Some(callback) = group_sink.as_deref_mut()
+                && let Some(end) =
+                    ends.as_ref().map_or_else(|| (i + 1 == count).then_some(text.len()), |v| v[i])
+            {
+                if !callback(start_byte, end) {
+                    break;
+                }
+                start_byte = end;
+            }
         }
         Ok(PttsResult {
             frames: frames as u32,
@@ -337,6 +362,51 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_BUNDLE with alignment"]
+    fn group_stop_and_resume() {
+        let dir = std::env::var_os("PTTS_TEST_BUNDLE").unwrap();
+        let mut engine = Engine::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
+        let sentence = "We walked along the river for a long while, talking about nothing much. ";
+        let text = sentence.repeat(5);
+        let mut offset = 0;
+        let mut groups = 0;
+        while offset < text.len() {
+            let input = &text[offset..];
+            let mut end = None;
+            let samples = std::cell::Cell::new(0);
+            let words = std::cell::Cell::new(0);
+            let result = engine
+                .speak_with_groups(
+                    input,
+                    &mut |pcm| {
+                        samples.set(samples.get() + pcm.len());
+                        true
+                    },
+                    &mut |_, _, _| words.set(words.get() + 1),
+                    &mut |a, b| {
+                        assert_eq!(a, 0);
+                        assert!(b > a && input.is_char_boundary(b));
+                        assert!(words.get() > 0);
+                        assert!(end.replace((b, samples.get(), words.get())).is_none());
+                        false
+                    },
+                )
+                .unwrap();
+            let (b, heard, timed) = end.unwrap();
+            assert_eq!(heard, result.samples);
+            assert_eq!(heard, samples.get());
+            assert_eq!(timed, words.get());
+            assert_eq!(b % sentence.len(), 0);
+            offset += b;
+            groups += 1;
+        }
+        assert!(groups > 1);
+        engine
+            .speak_with_groups(&text, &mut |_| false, &mut |_, _, _| panic!(), &mut |_, _| panic!())
+            .unwrap();
+    }
 
     /// Samples in a sentence at `delta`, with the same seed each time.
     fn samples(engine: &mut Engine, delta: f32) -> usize {

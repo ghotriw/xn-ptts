@@ -100,6 +100,7 @@ models for the device, about 10 s on an iPhone 16 Pro; later loads take about 0.
 |---|---|
 | `tts.speak(text) { samples in ... }` | Calls the closure with each 80 ms chunk as it is generated, then returns `SpeechStats`. |
 | `tts.speakWithWordTimestamps(text, onAudio:onWord:)` | Also reports each original-text word and its start/end in seconds. Requires a rebuilt local PhononCore and a Core ML bundle exported with `--alignment`. The pinned v0.8.5 package omits this method. |
+| `tts.speakWithWordTimestamps(text, onAudio:onWord:onGroupEnd:)` | With a rebuilt PhononCore, receive a `Range<Int>` in the input's UTF-8 bytes after each group's PCM and available words. Return `false` to finish successfully. |
 | `tts.stream(text)` | The same audio as an `AsyncThrowingStream<[Float], Error>`. |
 | `tts.synthesize(text)` | All the samples at once. |
 | `tts.voices`, `tts.setVoice(_:)` | The voices in the model folder, and switching between them (about 0.6 s). |
@@ -108,6 +109,12 @@ models for the device, about 10 s on an iPhone 16 Pro; later loads take about 0.
 | `tts.setDurationDelta(_:)` | Speaking rate from the next utterance on, -0.4 (about 1.25 times faster) to 0.4 (about 0.87 times), measured on 40m-en with one voice. Needs a rebuilt local PhononCore and a freshly exported bundle. The pinned v0.8.5 package omits this method. |
 | `tts.setTemperature(_:)`, `tts.setSeed(_:)` | Sampling from the next utterance on. Another seed, or a higher temperature, gives another take of the same text. |
 | `PhononPlayer` | Plays chunks as they arrive. `enqueue(_:)` and `stop()` work from any thread. |
+
+To resume after stopping at a group boundary, pass
+`String(decoding: text.utf8.dropFirst(range.upperBound), as: UTF8.self)` to the next call.
+Offsets restart at zero on each call. Chunks that share an original word complete together.
+Missing word timings do not suppress completion. If source mapping fails, only the full
+input range is reported. Cancelling during a chunk leaves that group unreported.
 
 Audio is mono Float32 at 24 kHz. Every method can be called from any thread or task, and an
 instance speaks one utterance at a time. Cancelling the task that called `speak` or consumes a

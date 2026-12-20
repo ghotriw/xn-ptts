@@ -17,7 +17,7 @@ let package = Package(
         .target(
             name: "PhononTTS",
             dependencies: ["PhononCore"],
-            swiftSettings: [.define("PTTS_WORD_TIMESTAMPS")],
+            swiftSettings: [.define("PTTS_WORD_TIMESTAMPS"), .define("PTTS_GROUP_END")],
             linkerSettings: [
                 .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),

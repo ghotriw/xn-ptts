@@ -44,6 +44,13 @@ bool ptts_speak(PttsHandle *h, const char *text, PttsFrameFn cb, void *user, Ptt
 /// Chunks ending before EOS do not produce timestamps.
 bool ptts_speak_with_words(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
                            PttsWordTimestampFn word_cb, void *user, PttsResult *out);
+/// Core ML only. After all audio and available words, report [start, end) byte offsets
+/// in valid UTF-8 input. Chunks sharing a source word finish together. If source
+/// mapping fails only the full range is reported. Return false for successful early stop.
+typedef bool (*PttsGroupEndFn)(size_t start, size_t end, void *user);
+bool ptts_speak_with_groups(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
+                            PttsWordTimestampFn word_cb, PttsGroupEndFn group_cb,
+                            void *user, PttsResult *out);
 /// NUL-separated voice names, ending in a second NUL. Borrowed.
 const char *ptts_voices(const PttsHandle *h);
 bool ptts_set_voice(PttsHandle *h, const char *name);

@@ -525,6 +525,27 @@ pub struct TimestampPlan {
 }
 
 impl TimestampPlan {
+    /// Before synthesis, snapshot resumable UTF-8 offsets after each fitted chunk.
+    /// A split or expanded source word must finish before it can be consumed.
+    pub fn group_ends(&self) -> Vec<Option<usize>> {
+        let mut consumed = 0;
+        self.chunks
+            .iter()
+            .enumerate()
+            .map(|(i, (_, sources))| {
+                for span in sources {
+                    consumed = consumed.max(span.end);
+                }
+                match self.chunks.get(i + 1) {
+                    None => Some(self.text.len()),
+                    Some((_, next)) => {
+                        next.first().filter(|s| s.start >= consumed).map(|s| s.start)
+                    }
+                }
+            })
+            .collect()
+    }
+
     /// Normalize and fit text once, validating tokenizer boundaries before generation.
     pub fn new(
         tokenizer: &dyn crate::Tokenizer,
@@ -806,6 +827,17 @@ mod mapping_tests {
             cut_off: None,
             chunks: [(vec!["▁a".into()], vec![first]), (vec!["▁b".into()], vec![second])].into(),
         }
+    }
+
+    #[test]
+    fn group_ends_cover_utf8_and_wait_for_shared_words_without_timestamps() {
+        let mut plan = two_chunks(2..7, 9..13);
+        plan.text = "  café  next  ".into();
+        let ends = plan.group_ends();
+        assert_eq!(ends, [Some(9), Some(plan.text.len())]);
+        assert_eq!(&plan.text[ends[0].unwrap()..], "next  ");
+        assert!(plan.finish_chunk(&[], 0.0, false).unwrap().is_empty());
+        assert_eq!(two_chunks(0..10, 0..10).group_ends(), [None, Some(15)]);
     }
 
     #[test]

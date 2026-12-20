@@ -175,17 +175,44 @@ pub unsafe extern "C" fn ptts_speak_with_words(
     user: *mut c_void,
     out: *mut PttsResult,
 ) -> bool {
+    unsafe { ptts_speak_with_groups(h, text, audio_cb, word_cb, None, user, out) }
+}
+
+/// As ptts_speak_with_words, with optional Core ML group completion.
+///
+/// # Safety
+/// Same requirements as [`ptts_speak_with_words`]. The group callback must also
+/// remain valid until return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptts_speak_with_groups(
+    h: *mut PttsHandle,
+    text: *const c_char,
+    audio_cb: PttsFrameFn,
+    word_cb: PttsWordTimestampFn,
+    group_cb: Option<extern "C" fn(usize, usize, *mut c_void) -> bool>,
+    user: *mut c_void,
+    out: *mut PttsResult,
+) -> bool {
     let h = unsafe { &mut *h };
     let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().to_string();
     let r = guarded(|| {
-        h.engine.speak_with_words(
-            &text,
-            &mut |pcm: &[f32]| audio_cb(pcm.as_ptr(), pcm.len(), user),
-            &mut |word: &str, start, end| {
-                let word = c_string(word);
-                word_cb(word.as_ptr(), start, end, user);
-            },
-        )
+        let mut audio = |pcm: &[f32]| audio_cb(pcm.as_ptr(), pcm.len(), user);
+        let mut words = |word: &str, start, end| {
+            let word = c_string(word);
+            word_cb(word.as_ptr(), start, end, user);
+        };
+        if let Some(cb) = group_cb {
+            #[cfg(target_vendor = "apple")]
+            return h
+                .engine
+                .speak_with_groups(&text, &mut audio, &mut words, &mut |a, b| cb(a, b, user));
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let _ = cb;
+                return Err("group callbacks require Core ML".into());
+            }
+        }
+        h.engine.speak_with_words(&text, &mut audio, &mut words)
     });
     match r {
         Ok(r) => {
