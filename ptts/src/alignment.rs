@@ -560,28 +560,36 @@ impl TimestampPlan {
                 "Japanese word timestamps are one interval per run of text without spaces"
             );
         }
-        let normalized = normalize.apply_with_spans(text);
-        // The chunks `plan::chunks` would make of the normalized text, keeping where each
-        // sentence lies in it.
-        let (prepared, groups) =
-            crate::tts_model::sentence_groups(tokenizer, &normalized.text, group, normalize)
+        let mut planned = Vec::new();
+        for (offset, paragraph) in plan::paragraphs(text) {
+            let normalized = normalize.apply_with_spans(paragraph);
+            // The chunks `plan::chunks` would make of the normalized text, keeping where each
+            // sentence lies in it.
+            let (prepared, groups) =
+                crate::tts_model::sentence_groups(tokenizer, &normalized.text, group, normalize)
+                    .map_err(|e| e.to_string())?;
+            let mut local = groups
+                .iter()
+                .map(|g| Chunk::new(g.text(&prepared), tokenizer, frame_rate))
+                .collect::<crate::Result<Vec<_>>>()
                 .map_err(|e| e.to_string())?;
-        let mut planned = groups
-            .iter()
-            .map(|g| Chunk::new(g.text(&prepared), tokenizer, frame_rate))
-            .collect::<crate::Result<Vec<_>>>()
-            .map_err(|e| e.to_string())?;
+            if local.is_empty() {
+                continue;
+            }
+            let mapping = match group_sources(&normalized, &prepared, &groups)? {
+                Some(mapping) => mapping,
+                None => {
+                    sentence_sources(&normalized, local.iter().map(|c| c.text.as_str()))?.collect()
+                }
+            };
+            for (chunk, sources) in local.iter_mut().zip(mapping) {
+                chunk.word_sources =
+                    sources.into_iter().map(|r| offset + r.start..offset + r.end).collect();
+            }
+            planned.extend(local);
+        }
         if planned.is_empty() {
             return Err("nothing to synthesize: the text is empty".into());
-        }
-        let mapping = match group_sources(&normalized, &prepared, &groups)? {
-            Some(mapping) => mapping,
-            None => {
-                sentence_sources(&normalized, planned.iter().map(|c| c.text.as_str()))?.collect()
-            }
-        };
-        for (chunk, sources) in planned.iter_mut().zip(mapping) {
-            chunk.word_sources = sources;
         }
         let mut chunks = plan::fit_with_word_limit(
             planned,
@@ -820,6 +828,21 @@ mod mapping_tests {
         fn decode(&self, tokens: &[u32]) -> xn::Result<String> {
             Ok(tokens.iter().filter_map(|&t| char::from_u32(t)).collect())
         }
+    }
+
+    #[test]
+    fn paragraphs_preserve_utf8_resume_offsets_in_both_plans() {
+        let text = "\nCafé noir\r\n  \nNext line\rEnd\n";
+        let en = Normalize::for_lang(crate::preprocess::Lang::En);
+        let (chunks, plan) = TimestampPlan::new(&Chars, text, en, 200, 200, 12.5).unwrap();
+        let plain = plan::chunks(&Chars, text, en, 200, 12.5).unwrap();
+        for parts in [&chunks, &plain] {
+            assert_eq!(
+                parts.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+                ["Café noir.", "Next line.", "End."]
+            );
+        }
+        assert_eq!(plan.group_ends(), [text.find("Next"), text.find("End"), Some(text.len())]);
     }
 
     #[test]
