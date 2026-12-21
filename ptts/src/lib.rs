@@ -131,6 +131,12 @@ pub trait Tokenizer {
     fn alignment_pieces(&self, _prompt: &str, _ids: &[u32]) -> Result<Vec<String>> {
         Err(Error::unsupported("this tokenizer does not expose word boundaries"))
     }
+    /// The byte range in `text` of each token [`Self::encode`] returns for it, or `None` from a
+    /// tokenizer that does not track them. Sentences are then cut from the text itself rather
+    /// than decoded, which keeps them exactly the text given.
+    fn offsets(&self, _text: &str) -> xn::Result<Option<Vec<std::ops::Range<usize>>>> {
+        Ok(None)
+    }
     fn encode(&self, text: &str) -> xn::Result<Vec<u32>>;
     fn decode(&self, tokens: &[u32]) -> xn::Result<String>;
 }

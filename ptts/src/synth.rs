@@ -242,10 +242,6 @@ pub struct SpeechOptions {
     /// `alignment_head` names one; text whose words cannot be found is still spoken, without
     /// timestamps, with a warning.
     pub word_timestamps: bool,
-    /// Override normalization for this utterance. Timestamps need the original text, so a
-    /// frontend that changes language without rebuilding (`ptts-ffi`'s `set_language`) passes
-    /// it here rather than normalizing the text itself.
-    pub normalize: Option<Normalize>,
     /// The flow-LM head word timestamps read, in place of the one known for the checkpoint.
     /// Needed for a checkpoint none is known for.
     pub alignment_head: Option<AlignmentHead>,
@@ -267,6 +263,9 @@ pub struct SpeechOptions {
     pub max_tokens_per_chunk: Option<usize>,
     /// Audio modules run over the PCM, in order, before it is handed out.
     pub post_process: Option<Vec<ModuleConfig>>,
+    /// How this request's text is normalized, in place of the [`SynthBuilder`]'s: for a
+    /// checkpoint trained on several languages, the language of this text.
+    pub normalize: Option<Normalize>,
 }
 
 impl SpeechOptions {
@@ -299,6 +298,11 @@ impl SpeechOptions {
         self.post_process = Some(modules.into_iter().collect());
         self
     }
+
+    pub fn normalize(mut self, normalize: impl Into<Normalize>) -> Self {
+        self.normalize = Some(normalize.into());
+        self
+    }
 }
 
 /// Defaults applied to every request unless overridden per call.
@@ -310,6 +314,8 @@ struct Defaults {
     cfg_coef: Option<f32>,
     max_tokens_per_chunk: usize,
     post_process: Vec<ModuleConfig>,
+    /// How text is normalized. See [`SynthBuilder::new`].
+    normalize: Normalize,
 }
 
 /// Merge per-request overrides onto the settings a [`SynthBuilder`] was given.
@@ -341,15 +347,12 @@ fn resolve(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
         },
         max_tokens_per_chunk: opts.max_tokens_per_chunk.unwrap_or(defaults.max_tokens_per_chunk),
         post_process: opts.post_process.clone().unwrap_or_else(|| defaults.post_process.clone()),
+        normalize: opts.normalize.unwrap_or(defaults.normalize),
     })
 }
 
 /// What a session is built with: [`resolve`]'s settings and how it normalizes text.
-fn session_settings(
-    defaults: &Defaults,
-    normalize: Normalize,
-    opts: &SpeechOptions,
-) -> Result<(Defaults, Normalize)> {
+fn session_settings(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
     // Refused rather than dropped: a session's stream captures no attention, so the caller
     // would get an empty list and no reason why.
     if opts.word_timestamps || !opts.alignment_probes.is_empty() {
@@ -357,7 +360,7 @@ fn session_settings(
             "word timestamps are only available on one-shot streams, not on a session",
         ));
     }
-    Ok((resolve(defaults, opts)?, opts.normalize.unwrap_or(normalize)))
+    resolve(defaults, opts)
 }
 
 /// A registered voice: the conditioning embedding, plus the encoding of
@@ -389,8 +392,6 @@ struct SynthOf<Q: BackendQ> {
     /// under the same name wins.
     aliases: BTreeMap<String, String>,
     defaults: Defaults,
-    /// How every request's text is normalized. See [`SynthBuilder::new`].
-    normalize: Normalize,
     /// Each voice's primed KV prefix, keyed by name and by whether guidance is on: the null
     /// branch's prefix differs, the coefficient does not enter the state. Sized to the prompt;
     /// copied out to each generation's budget.
@@ -502,7 +503,7 @@ impl<Q: BackendQ> SynthOf<Q> {
             base,
             cfg_base,
             seq_budget,
-            normalize: self.normalize,
+            normalize: settings.normalize,
             post_process: settings.post_process.clone(),
             inline_decode: self.inline_decode,
             graphs: Arc::clone(&self.graphs),
@@ -681,7 +682,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn normalization(&self) -> Normalize {
-        self.normalize
+        self.defaults.normalize
     }
 
     fn device_name(&self) -> String {
@@ -875,14 +876,13 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn session(&self, opts: &SpeechOptions, max_seq_len: usize) -> Result<Session> {
-        let (settings, normalize) = session_settings(&self.defaults, self.normalize, opts)?;
-        let mut session = self.session_at(&settings, max_seq_len)?;
-        session.normalize = normalize;
+        let settings = session_settings(&self.defaults, opts)?;
+        let session = self.session_at(&settings, max_seq_len)?;
         Ok(Session(Box::new(session)))
     }
 
     fn session_default(&self, opts: &SpeechOptions) -> Result<Session> {
-        let (settings, normalize) = session_settings(&self.defaults, self.normalize, opts)?;
+        let settings = session_settings(&self.defaults, opts)?;
         let tokens = settings.max_tokens_per_chunk.min(plan::MAX_FIT_TOKENS);
         let prompt = match self.voice_for(settings.voice.as_deref())? {
             Some((_, voice)) => voice.emb.dim(1usize)?,
@@ -891,8 +891,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         let seq_budget = prompt.max(plan::PROMPT_SEQ_HEADROOM)
             + tokens
             + plan::frame_budget(tokens, self.cfg.mimi.frame_rate);
-        let mut session = self.session_at(&settings, seq_budget)?;
-        session.normalize = normalize;
+        let session = self.session_at(&settings, seq_budget)?;
         Ok(Session(Box::new(session)))
     }
 
@@ -909,7 +908,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         rng: Box<dyn crate::flow_lm::Rng + Send>,
     ) -> Result<SpeechStream> {
         let settings = resolve(&self.defaults, opts)?;
-        let normalize = opts.normalize.unwrap_or(self.normalize);
+        let normalize = settings.normalize;
         // Asked for timestamps a checkpoint cannot give, with no head known for it or one
         // outside it, a request fails before any audio: a mistake in setup shows at once.
         // Text they cannot be planned for is still spoken, without them, below.
@@ -2433,8 +2432,8 @@ impl SynthBuilder {
                 cfg_coef: self.cfg_coef,
                 max_tokens_per_chunk: self.max_tokens_per_chunk,
                 post_process: self.post_process.clone(),
+                normalize: self.normalize,
             },
-            normalize: self.normalize,
             conditioners,
             conditions: None,
             inline_decode,
@@ -2883,6 +2882,7 @@ mod tests {
             cfg_coef: None,
             max_tokens_per_chunk: 50,
             post_process: vec![],
+            normalize: Normalize::OFF,
         }
     }
 
@@ -2903,21 +2903,21 @@ mod tests {
     #[test]
     fn a_session_takes_the_normalization_it_is_given() {
         let english = Normalize::for_lang(Lang::En);
+        let base = Defaults { normalize: english, ..defaults() };
         let french = Normalize::for_lang(Lang::Fr);
         let opts = SpeechOptions { normalize: Some(french), ..Default::default() };
-        assert_eq!(session_settings(&defaults(), english, &opts).unwrap().1, french);
+        assert_eq!(session_settings(&base, &opts).unwrap().normalize, french);
         let plain = SpeechOptions::default();
-        assert_eq!(session_settings(&defaults(), english, &plain).unwrap().1, english);
+        assert_eq!(session_settings(&base, &plain).unwrap().normalize, english);
     }
 
     #[test]
     fn a_session_refuses_word_timestamps_rather_than_dropping_them() {
-        let normalize = Normalize::for_lang(Lang::En);
         for opts in [
             SpeechOptions { word_timestamps: true, ..Default::default() },
             SpeechOptions { alignment_probes: vec![(vec![], 0.0)], ..Default::default() },
         ] {
-            let err = session_settings(&defaults(), normalize, &opts).err().unwrap();
+            let err = session_settings(&defaults(), &opts).err().unwrap();
             assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
         }
     }
@@ -3053,6 +3053,14 @@ mod tests {
         assert!(stream.next().unwrap().is_err());
         assert!(stopped.load(Ordering::Acquire));
         assert!(stream.next().is_none());
+    }
+
+    #[test]
+    fn a_request_can_take_its_own_language() {
+        let builder = resolve(&defaults(), &SpeechOptions::default()).unwrap();
+        assert_eq!(builder.normalize, Normalize::OFF);
+        let french = SpeechOptions::default().normalize(Normalize::for_lang(Lang::Fr));
+        assert_eq!(resolve(&defaults(), &french).unwrap().normalize, Normalize::for_lang(Lang::Fr));
     }
 
     #[test]

@@ -78,6 +78,11 @@ impl crate::Tokenizer for Tok {
         Tok::alignment_pieces(self, prompt, ids)
     }
 
+    fn offsets(&self, text: &str) -> xn::Result<Option<Vec<std::ops::Range<usize>>>> {
+        let encoded = self.0.encode(text, false).map_err(xn::Error::wrap)?;
+        Ok(Some(encoded.get_offsets().iter().map(|&(a, b)| a..b).collect()))
+    }
+
     fn encode(&self, text: &str) -> xn::Result<Vec<u32>> {
         let encoded = self.0.encode(text, false).map_err(xn::Error::wrap)?;
         Ok(encoded.get_ids().to_vec())
