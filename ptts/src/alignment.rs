@@ -540,10 +540,25 @@ impl TimestampPlan {
             );
         }
         let normalized = normalize.apply_with_spans(text);
-        let mut planned =
-            plan::chunks(tokenizer, &normalized.text, Normalize::OFF, group, frame_rate)
+        // The chunks `plan::chunks` would make of the normalized text, keeping where each
+        // sentence lies in it.
+        let (prepared, groups) =
+            crate::tts_model::sentence_groups(tokenizer, &normalized.text, Some(group))
                 .map_err(|e| e.to_string())?;
-        let mapping = sentence_sources(&normalized, planned.iter().map(|c| c.text.as_str()))?;
+        let mut planned = groups
+            .iter()
+            .map(|g| Chunk::new(g.text(&prepared), tokenizer, frame_rate))
+            .collect::<crate::Result<Vec<_>>>()
+            .map_err(|e| e.to_string())?;
+        if planned.is_empty() {
+            return Err("nothing to synthesize: the text is empty".into());
+        }
+        let mapping = match group_sources(&normalized, &prepared, &groups)? {
+            Some(mapping) => mapping,
+            None => {
+                sentence_sources(&normalized, planned.iter().map(|c| c.text.as_str()))?.collect()
+            }
+        };
         for (chunk, sources) in planned.iter_mut().zip(mapping) {
             chunk.word_sources = sources;
         }
@@ -655,6 +670,44 @@ fn include_prompt_stop(prompt: &str, sources: &mut Sources) -> Result<(), String
     Ok(())
 }
 
+/// Each chunk's word sources, when every sentence is a range of `prepared` (the tokenizer reports
+/// offsets): a word of a chunk lies inside one word of `prepared`, and takes its source. A word
+/// that a sentence end cuts in two (`Hello!World`) gives both halves the same source, as
+/// [`plan::fit`] does when it cuts a word. `None` when a sentence was decoded instead.
+fn group_sources(
+    normalized: &NormalizedText,
+    prepared: &str,
+    groups: &[crate::tts_model::SentenceGroup],
+) -> Result<Option<Vec<Sources>>, String> {
+    use crate::tts_model::Sentence;
+    let mut sources: Sources = normalized.words.iter().map(|w| w.source.clone()).collect();
+    include_prompt_stop(prepared, &mut sources)?;
+    let starts: Vec<usize> = word_ranges(prepared).map(|r| r.start).collect();
+    let mut result = Vec::with_capacity(groups.len());
+    for group in groups {
+        let mut spans = Vec::new();
+        for sentence in &group.0 {
+            let Sentence::Range(range) = sentence else { return Ok(None) };
+            for word in word_ranges(&prepared[range.clone()]) {
+                let at = range.start + word.start;
+                // The word of `prepared` this one starts in: the last to start at or before it.
+                let index = starts.partition_point(|&s| s <= at).saturating_sub(1);
+                spans.push(sources[index].clone());
+            }
+        }
+        result.push(spans);
+    }
+    Ok(Some(result))
+}
+
+/// The byte range of each whitespace-separated word of `text`, as `split_whitespace` finds them.
+fn word_ranges(text: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    text.split_whitespace().map(move |word| {
+        let start = word.as_ptr() as usize - text.as_ptr() as usize;
+        start..start + word.len()
+    })
+}
+
 // Sentence decoding may add a space inside a source word. Consume only
 // the decoded prefix, retaining the source until the whole word is used.
 fn sentence_sources<'a>(
@@ -718,6 +771,57 @@ fn emit_words(
 #[cfg(test)]
 mod mapping_tests {
     use super::*;
+
+    /// One token per character but spaces, with offsets. Decoding drops `▁`, as a SentencePiece
+    /// decoder turns a literal one into a space, so sentences cut by decoding lose it.
+    struct Letters;
+
+    impl crate::Tokenizer for Letters {
+        fn alignment_pieces(&self, prompt: &str, ids: &[u32]) -> crate::Result<Vec<String>> {
+            let pieces: Vec<String> = prompt
+                .split_whitespace()
+                .flat_map(|w| w.chars().enumerate())
+                .map(|(i, c)| if i == 0 { format!("▁{c}") } else { c.to_string() })
+                .collect();
+            assert_eq!(pieces.len(), ids.len());
+            Ok(pieces)
+        }
+        fn offsets(&self, text: &str) -> xn::Result<Option<Vec<std::ops::Range<usize>>>> {
+            let chars = text.char_indices().filter(|(_, c)| !c.is_whitespace());
+            Ok(Some(chars.map(|(i, c)| i..i + c.len_utf8()).collect()))
+        }
+        fn encode(&self, text: &str) -> xn::Result<Vec<u32>> {
+            Ok(text.chars().filter(|c| !c.is_whitespace()).map(u32::from).collect())
+        }
+        fn decode(&self, ids: &[u32]) -> xn::Result<String> {
+            Ok(ids.iter().filter_map(|&id| char::from_u32(id)).filter(|&c| c != '▁').collect())
+        }
+    }
+
+    /// The words a plan times when every chunk ends with EOS.
+    fn timed_words(text: &str, group: usize, max: usize) -> Vec<String> {
+        let (chunks, mut plan) =
+            TimestampPlan::new(&Letters, text, Normalize::OFF, group, max, 12.5).unwrap();
+        let mut words = Vec::new();
+        for chunk in &chunks {
+            let n = chunk.tokens.len();
+            let rows = vec![vec![1.0 / n as f32; n]; 2 * n];
+            words.extend(plan.finish_chunk(&rows, 0.0, true).unwrap().into_iter().map(|w| w.word));
+        }
+        words
+    }
+
+    #[test]
+    fn sentences_cut_from_the_text_keep_what_decoding_loses() {
+        // Each sentence a chunk of its own: decoding would drop the `▁`, and with it the match
+        // between the chunks and the source words.
+        assert_eq!(timed_words("Hi ▁there! Go on.", 4, 1200), ["Hi", "▁there!", "Go", "on."]);
+        // A sentence end inside a word leaves its halves in two chunks; it is timed once.
+        assert_eq!(timed_words("Hello!World again", 4, 1200), ["Hello!World", "again"]);
+        // Cut again to fit: still every word, once.
+        let text = "one two three four five six seven eight nine ten.";
+        assert_eq!(timed_words(text, 50, 12), text.split_whitespace().collect::<Vec<_>>());
+    }
 
     #[test]
     fn contextual_rewrite_merges_overlapping_sources_across_chunks() {

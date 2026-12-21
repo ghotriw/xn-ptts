@@ -562,6 +562,51 @@ pub fn split_into_best_sentences(
     text: &str,
     max_tokens: Option<usize>,
 ) -> Result<Vec<String>> {
+    let (prepared, groups) = sentence_groups(tokenizer, text, max_tokens)?;
+    Ok(groups.iter().map(|group| group.text(&prepared)).collect())
+}
+
+/// One sentence of [`sentence_groups`]: where it lies in the prepared text, or, for a tokenizer
+/// that does not report offsets, its decoded tokens.
+#[derive(Clone, Debug)]
+pub(crate) enum Sentence {
+    Range(std::ops::Range<usize>),
+    Decoded(String),
+}
+
+/// The sentences one chunk of [`sentence_groups`] holds.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SentenceGroup(pub Vec<Sentence>);
+
+impl SentenceGroup {
+    /// The chunk's text: its sentences, trimmed and joined with a space.
+    pub(crate) fn text(&self, prepared: &str) -> String {
+        let parts = self.0.iter().map(|sentence| match sentence {
+            Sentence::Range(range) => prepared[range.clone()].trim(),
+            Sentence::Decoded(text) => text.as_str(),
+        });
+        parts.collect::<Vec<_>>().join(" ").trim().to_owned()
+    }
+}
+
+#[test]
+fn decoded_sentences_keep_internal_whitespace() {
+    let group = SentenceGroup(vec![
+        Sentence::Decoded(" Hello! ".into()),
+        Sentence::Decoded(" World. ".into()),
+    ]);
+    assert_eq!(group.text(""), "Hello!   World.");
+}
+
+/// [`split_into_best_sentences`], keeping where each sentence came from: the text after
+/// [`prepare_text_prompt`], and each chunk's sentences. With a tokenizer that reports token
+/// offsets ([`crate::Tokenizer::offsets`]), sentences are cut from the prepared text at their first
+/// token's offset, so together they cover it exactly; otherwise each is its tokens decoded.
+pub(crate) fn sentence_groups(
+    tokenizer: &dyn crate::Tokenizer,
+    text: &str,
+    max_tokens: Option<usize>,
+) -> Result<(String, Vec<SentenceGroup>)> {
     let max_tokens = max_tokens.unwrap_or(MAX_TOKENS_PER_CHUNK);
     let (prepared, _) = prepare_text_prompt(text);
     let prepared = prepared.trim().to_string();
@@ -597,42 +642,50 @@ pub fn split_into_best_sentences(
     }
     sentence_boundaries.push(tokens.len());
 
-    // Build (token_count, sentence_text) pairs by decoding each token sub-range.
+    // Where each sentence starts in `prepared`: its first token's offset. The cuts must rise and
+    // fall on character boundaries; a tokenizer whose offsets do not is read by decoding instead.
+    let cuts = tokenizer.offsets(&prepared)?.filter(|o| o.len() == tokens.len()).and_then(|o| {
+        let inner = &sentence_boundaries[1..sentence_boundaries.len() - 1];
+        let mut cuts: Vec<usize> = std::iter::once(0)
+            .chain(inner.iter().map(|&i| o[i].start))
+            .chain(std::iter::once(prepared.len()))
+            .collect();
+        cuts.dedup();
+        let valid = cuts.windows(2).all(|w| w[0] < w[1])
+            && cuts.iter().all(|&c| prepared.is_char_boundary(c));
+        (valid && cuts.len() == sentence_boundaries.len()).then_some(cuts)
+    });
+
+    // (token_count, sentence) pairs.
     let mut sentences = Vec::new();
-    for window in sentence_boundaries.windows(2) {
+    for (k, window) in sentence_boundaries.windows(2).enumerate() {
         let (start, end) = (window[0], window[1]);
-        let text = tokenizer.decode(&tokens[start..end])?;
-        sentences.push((end - start, text));
+        let sentence = match &cuts {
+            Some(cuts) => Sentence::Range(cuts[k]..cuts[k + 1]),
+            None => Sentence::Decoded(tokenizer.decode(&tokens[start..end])?),
+        };
+        sentences.push((end - start, sentence));
     }
 
     // Greedily group sentences into chunks that stay under max_tokens.
-    let mut chunks = Vec::new();
-    let mut current_chunk = String::new();
+    let mut groups = Vec::new();
+    let mut current = SentenceGroup::default();
     let mut current_token_count = 0;
 
     for (nb_tokens, sentence) in sentences {
-        if current_chunk.is_empty() {
-            current_chunk = sentence;
-            current_token_count = nb_tokens;
-            continue;
+        if !current.0.is_empty() && current_token_count + nb_tokens > max_tokens {
+            groups.push(std::mem::take(&mut current));
+            current_token_count = 0;
         }
-
-        if current_token_count + nb_tokens > max_tokens {
-            chunks.push(current_chunk.trim().to_string());
-            current_chunk = sentence;
-            current_token_count = nb_tokens;
-        } else {
-            current_chunk.push(' ');
-            current_chunk.push_str(&sentence);
-            current_token_count += nb_tokens;
-        }
+        current.0.push(sentence);
+        current_token_count += nb_tokens;
     }
-
-    if !current_chunk.is_empty() {
-        chunks.push(current_chunk.trim().to_string());
+    if !current.0.is_empty() {
+        groups.push(current);
     }
+    groups.retain(|group| !group.text(&prepared).is_empty());
 
-    Ok(chunks)
+    Ok((prepared, groups))
 }
 
 /// The marks a sentence ends with: `.`, `!`, `...` and `?`, then `。`, `！` and `？` in Japanese
