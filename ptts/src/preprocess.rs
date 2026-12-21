@@ -2238,6 +2238,40 @@ mod tests {
     }
 
     #[test]
+    fn words_in_capitals_are_read_as_words_unless_they_are_abbreviations() {
+        let cases = [
+            ("ONE, TWO THREE", "One, two three"),
+            ("CHAPTER ONE", "Chapter one"),
+            ("THE END", "The end"),
+            ("I LOVE YOU", "I love you"),
+            ("This is VERY important", "This is very important"),
+            ("USA, UK, BBC, FBI", "USA, UK, BBC, FBI"),
+            ("THE USA AND THE UK", "The USA and the UK"),
+            ("CPU, GPU, HTML, USB", "CPU, GPU, HTML, USB"),
+            ("COVID-19, GPT-4, B2B", "COVID-19, GPT-4, B2B"),
+        ];
+        for (input, expected) in cases {
+            let tracked = Normalize::for_lang(Lang::En).apply_with_spans(input);
+            // Words are replaced one for one: the timestamps' spans are the source's.
+            assert_eq!(tracked.words.len(), tracked.text.split_whitespace().count(), "{input:?}");
+            assert!(tracked.words.iter().all(|w| !input[w.source.clone()].is_empty()), "{input:?}");
+            assert_eq!(tracked.text, expected, "{input:?}");
+        }
+        // Each word still points at exactly the source word it came from.
+        let input = "THE END. IT support, ONE, TWO THREE";
+        let tracked = Normalize::for_lang(Lang::En).apply_with_spans(input);
+        assert_eq!(tracked.text, "The end. IT support, one, two three");
+        let sources: Vec<&str> = tracked.words.iter().map(|w| &input[w.source.clone()]).collect();
+        assert_eq!(sources, ["THE", "END.", "IT", "support,", "ONE,", "TWO", "THREE"]);
+        // The rule can be turned off by name, and only English reads it.
+        let off: Rules = "numbers,codes".parse().unwrap();
+        assert_eq!(normalize_text("CHAPTER ONE", Lang::En, off), "CHAPTER ONE");
+        assert_eq!(normalize_text("CHAPTER ONE", Lang::En, Rules::NONE), "CHAPTER ONE");
+        assert_eq!(normalize_text("CHAPTER ONE", Lang::De, Rules::DEFAULT), "CHAPTER ONE");
+        assert!("uppercase".parse::<Rules>().is_ok());
+    }
+
+    #[test]
     fn spoken_symbols_follow_the_language() {
         assert_eq!(normalize_text("a@b", Lang::En, Rules::DEFAULT), "a at b");
         assert_eq!(normalize_text("a@b", Lang::Fr, Rules::DEFAULT), "a arobaze b");
