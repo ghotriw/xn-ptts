@@ -41,7 +41,7 @@ use ptts::plan::{self, EosPolicy};
 use ptts::preprocess::{Normalize, Rules};
 use ptts::tok::Tok;
 use ptts::transformer::{LayerAttentionState, StreamingMHAState, StreamingTransformerState};
-use ptts::tts_model::{MAX_TOKENS_PER_CHUNK, TTSConfig, TTSModel, TTSState};
+use ptts::tts_model::{MAX_TOKENS_PER_CHUNK, TTSConfig, TTSModel, TTSState, VOICE_CONDITIONER};
 use xn::nn::{Linear, Path, VB};
 use xn::quantized::Q80F32;
 use xn::{Backend, BackendQ, CPU, CpuDevice, Result, Tensor, TypedTensor, Unquantized};
@@ -115,6 +115,13 @@ impl Settings {
             xn::bail!(
                 "this checkpoint has baked-in voices, which the browser build does not support"
             )
+        }
+        // A checkpoint whose voices are a `voice_name` table speaks with its default voice when
+        // none is given, as the native frontends do.
+        if !values.contains_key(VOICE_CONDITIONER)
+            && let Some(voice) = cfg.table_voices().into_iter().next()
+        {
+            values.extend(voice.conditions);
         }
         Ok(Self { cfg, normalize, conditions: values })
     }
@@ -208,9 +215,17 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         Ok(state.flow_lm_state.transformer_state)
     }
 
+    /// The state before any text with no voice prompt: empty, but for the voice sink's dropped
+    /// token on a checkpoint that has one, as `TTSModel::prompt_no_voice` leaves it.
+    fn unprompted_state(&self) -> Result<RawState<Q::B>> {
+        let mut state = self.model.init_flow_lm_state(1, self.model.voice_prompt_len(0).max(1))?;
+        self.model.prompt_no_voice(&mut state)?;
+        Ok(state.flow_lm_state.transformer_state)
+    }
+
     fn start_generation(
         &mut self,
-        voice_index: usize,
+        voice_index: Option<usize>,
         text: &str,
         temperature: f32,
         seed: u64,
@@ -223,8 +238,16 @@ impl<Q: BackendQ<T = f32>> Engine<Q> {
         // Built here rather than after planning: a temperature that cannot produce a
         // distribution should be refused before any work is done.
         let rng = NormalRng::new(temperature, seed)?;
-        let Some(voice) = self.voice_states.get(voice_index) else {
-            xn::bail!("invalid voice index: {voice_index}")
+        let unprompted;
+        let voice = match voice_index {
+            Some(i) => match self.voice_states.get(i) {
+                Some(voice) => voice,
+                None => xn::bail!("invalid voice index: {i}"),
+            },
+            None => {
+                unprompted = self.unprompted_state()?;
+                &unprompted
+            }
         };
         let Some(tokenizer) = self.model.flow_lm.conditioner.tokenizer.as_deref() else {
             xn::bail!("this model was loaded without a tokenizer")
@@ -505,9 +528,11 @@ impl Model {
 
     /// Normalizes `text`, splits it into sentence-aligned chunks and tokenizes them. Returns
     /// the number of chunks. Runs no model: call `next_chunk` to start the first one.
+    /// `voice_index` is from `add_voice`; left out, the text is spoken with no voice prompt,
+    /// which is how a checkpoint whose voice is a condition (`voice_name`) speaks.
     pub fn start_generation(
         &self,
-        voice_index: usize,
+        voice_index: Option<usize>,
         text: &str,
         temperature: f32,
         seed: u64,
@@ -821,4 +846,51 @@ pub fn start_cpu_pool(workers: usize) -> usize {
     );
     xn::threadpool::set_min_parallel_work(MIN_PARALLEL_WORK);
     size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Settings, VOICE_CONDITIONER};
+
+    /// The test checkpoint's config, as one whose voices are a `voice_name` table: no voice
+    /// prompt in front of the frames, and the table summed in.
+    fn table_config(default_value: Option<&str>) -> Vec<u8> {
+        let mut cfg: serde_json::Value =
+            serde_json::from_str(include_str!("../../ptts/tests/fixtures/config.json")).unwrap();
+        let mut lut = serde_json::json!({
+            "n_bins": 2, "dim": 8, "tokenizer": "noop", "possible_values": ["first", "second"],
+        });
+        if let Some(d) = default_value {
+            lut["default_value"] = d.into();
+        }
+        cfg["conditioners"] =
+            serde_json::json!([{ "type": "lut", "name": "voice_name", "lut": lut }]);
+        cfg["fuser"] =
+            serde_json::json!({ "sum": ["voice_name"], "prepend": ["transcript_in_segment"] });
+        serde_json::to_vec(&cfg).unwrap()
+    }
+
+    fn voice(config: &[u8], conditions: &[&str]) -> Option<String> {
+        let conditions: Vec<String> = conditions.iter().map(|c| c.to_string()).collect();
+        let settings = Settings::parse(config, "en", None, &conditions).unwrap();
+        settings.conditions.get(VOICE_CONDITIONER).cloned()
+    }
+
+    #[test]
+    fn a_voice_table_defaults_to_its_default_voice() {
+        assert_eq!(voice(&table_config(Some("second")), &[]).as_deref(), Some("second"));
+        assert_eq!(voice(&table_config(None), &[]).as_deref(), Some("first"));
+        assert_eq!(voice(&table_config(Some("")), &[]).as_deref(), Some("first"));
+        // A voice given wins.
+        assert_eq!(
+            voice(&table_config(Some("second")), &["voice_name=first"]).as_deref(),
+            Some("first")
+        );
+    }
+
+    #[test]
+    fn a_checkpoint_with_a_voice_prompt_gets_no_voice_name() {
+        let config = include_bytes!("../../ptts/tests/fixtures/config.json");
+        assert_eq!(voice(config, &[]), None);
+    }
 }

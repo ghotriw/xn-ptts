@@ -65,7 +65,9 @@ use crate::loader;
 use crate::plan::{self, Chunk, EosPolicy, FadeIn};
 use crate::preprocess::Normalize;
 use crate::step_graph::{GRAPH_SIZES, GraphPool, StepGraph};
-use crate::tts_model::{MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState};
+use crate::tts_model::{
+    MAX_TOKENS_PER_CHUNK, MimiEnc, MimiLatent, TTSConfig, TTSModel, TTSState, VOICE_CONDITIONER,
+};
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path as FsPath, PathBuf};
@@ -240,10 +242,6 @@ pub struct SpeechOptions {
     /// `alignment_head` names one; text whose words cannot be found is still spoken, without
     /// timestamps, with a warning.
     pub word_timestamps: bool,
-    /// Override normalization for this utterance. Timestamps need the original text, so a
-    /// frontend that changes language without rebuilding (`ptts-ffi`'s `set_language`) passes
-    /// it here rather than normalizing the text itself.
-    pub normalize: Option<Normalize>,
     /// The flow-LM head word timestamps read, in place of the one known for the checkpoint.
     /// Needed for a checkpoint none is known for.
     pub alignment_head: Option<AlignmentHead>,
@@ -265,6 +263,9 @@ pub struct SpeechOptions {
     pub max_tokens_per_chunk: Option<usize>,
     /// Audio modules run over the PCM, in order, before it is handed out.
     pub post_process: Option<Vec<ModuleConfig>>,
+    /// How this request's text is normalized, in place of the [`SynthBuilder`]'s: for a
+    /// checkpoint trained on several languages, the language of this text.
+    pub normalize: Option<Normalize>,
 }
 
 impl SpeechOptions {
@@ -297,6 +298,11 @@ impl SpeechOptions {
         self.post_process = Some(modules.into_iter().collect());
         self
     }
+
+    pub fn normalize(mut self, normalize: impl Into<Normalize>) -> Self {
+        self.normalize = Some(normalize.into());
+        self
+    }
 }
 
 /// Defaults applied to every request unless overridden per call.
@@ -308,6 +314,8 @@ struct Defaults {
     cfg_coef: Option<f32>,
     max_tokens_per_chunk: usize,
     post_process: Vec<ModuleConfig>,
+    /// How text is normalized. See [`SynthBuilder::new`].
+    normalize: Normalize,
 }
 
 /// Merge per-request overrides onto the settings a [`SynthBuilder`] was given.
@@ -339,15 +347,12 @@ fn resolve(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
         },
         max_tokens_per_chunk: opts.max_tokens_per_chunk.unwrap_or(defaults.max_tokens_per_chunk),
         post_process: opts.post_process.clone().unwrap_or_else(|| defaults.post_process.clone()),
+        normalize: opts.normalize.unwrap_or(defaults.normalize),
     })
 }
 
 /// What a session is built with: [`resolve`]'s settings and how it normalizes text.
-fn session_settings(
-    defaults: &Defaults,
-    normalize: Normalize,
-    opts: &SpeechOptions,
-) -> Result<(Defaults, Normalize)> {
+fn session_settings(defaults: &Defaults, opts: &SpeechOptions) -> Result<Defaults> {
     // Refused rather than dropped: a session's stream captures no attention, so the caller
     // would get an empty list and no reason why.
     if opts.word_timestamps || !opts.alignment_probes.is_empty() {
@@ -355,15 +360,23 @@ fn session_settings(
             "word timestamps are only available on one-shot streams, not on a session",
         ));
     }
-    Ok((resolve(defaults, opts)?, opts.normalize.unwrap_or(normalize)))
+    resolve(defaults, opts)
 }
 
 /// A registered voice: the conditioning embedding, plus the encoding of
-/// equal-length silence when the model needs one for CFG.
+/// equal-length silence when the model needs one for CFG. A built-in voice with no prompt has an
+/// empty embedding and is its `conditions` alone.
 struct Voice<Q: BackendQ> {
     emb: Tensor<Q::T, Q::B>,
     null_emb: Option<Tensor<Q::T, Q::B>>,
     conditions: Option<Tensor<Q::T, Q::B>>,
+}
+
+/// The built-in voice a [`VOICE_CONDITIONER`] value given as a condition names, which a request
+/// that names no voice then speaks in: a built-in voice's own conditions win over those given.
+fn conditioned_voice(cfg: &TTSConfig, given: &HashMap<String, String>) -> Option<String> {
+    let value = given.get(VOICE_CONDITIONER)?;
+    cfg.voices.iter().any(|v| v.name == *value).then(|| value.clone())
 }
 
 /// A loaded model, with the weight format fixed at compile time. Always reached through
@@ -375,9 +388,10 @@ struct SynthOf<Q: BackendQ> {
     mimi_enc: Option<MimiEnc<Q>>,
     cfg: TTSConfig,
     voices: BTreeMap<String, Voice<Q>>,
+    /// Other names of registered voices, see [`SynthApi::add_voice_alias`]. A voice registered
+    /// under the same name wins.
+    aliases: BTreeMap<String, String>,
     defaults: Defaults,
-    /// How every request's text is normalized. See [`SynthBuilder::new`].
-    normalize: Normalize,
     /// Each voice's primed KV prefix, keyed by name and by whether guidance is on: the null
     /// branch's prefix differs, the coefficient does not enter the state. Sized to the prompt;
     /// copied out to each generation's budget.
@@ -489,7 +503,7 @@ impl<Q: BackendQ> SynthOf<Q> {
             base,
             cfg_base,
             seq_budget,
-            normalize: self.normalize,
+            normalize: settings.normalize,
             post_process: settings.post_process.clone(),
             inline_decode: self.inline_decode,
             graphs: Arc::clone(&self.graphs),
@@ -508,7 +522,9 @@ impl<Q: BackendQ> SynthOf<Q> {
     fn voice_for(&self, name: Option<&str>) -> Result<Option<(&str, &Voice<Q>)>> {
         let default = if name.is_none() { self.default_voice() } else { None };
         let Some(name) = name.or(default.as_deref()) else { return Ok(None) };
-        match self.voices.get_key_value(name) {
+        let found = self.voices.get_key_value(name);
+        let found = found.or_else(|| self.voices.get_key_value(self.aliases.get(name)?));
+        match found {
             Some((name, voice)) => Ok(Some((name.as_str(), voice))),
             None => Err(Error::UnknownVoice { name: name.to_string(), known: self.voices() }),
         }
@@ -526,18 +542,24 @@ impl<Q: BackendQ> SynthOf<Q> {
         seq_budget: usize,
         cfg_coef: Option<f32>,
     ) -> Result<(TTSState<Q>, Option<(f32, TTSState<Q>)>)> {
-        let Some((name, voice)) = self.voice_for(voice)? else {
-            let mut state = self.unprompted_state(seq_budget)?;
-            state.flow_lm_state.conditions = self.conditions.clone();
-            let cfg_state = match cfg_coef {
-                None => None,
-                Some(coef) => {
-                    let mut null_state = self.unprompted_state(seq_budget)?;
-                    null_state.flow_lm_state.conditions = self.conditions.clone();
-                    Some((coef, null_state))
-                }
-            };
-            return Ok((state, cfg_state));
+        let (name, voice) = match self.voice_for(voice)? {
+            Some((name, voice)) if voice.emb.dim(1usize)? > 0 => (name, voice),
+            // No voice, or one with no prompt: nothing to prime, only conditions to set.
+            voice => {
+                let conditions = voice.and_then(|(_, v)| v.conditions.clone());
+                let conditions = conditions.or_else(|| self.conditions.clone());
+                let mut state = self.unprompted_state(seq_budget)?;
+                state.flow_lm_state.conditions = conditions.clone();
+                let cfg_state = match cfg_coef {
+                    None => None,
+                    Some(coef) => {
+                        let mut null_state = self.unprompted_state(seq_budget)?;
+                        null_state.flow_lm_state.conditions = conditions;
+                        Some((coef, null_state))
+                    }
+                };
+                return Ok((state, cfg_state));
+            }
         };
 
         let frames = self.model.voice_prompt_len(voice.emb.dim(1usize)?);
@@ -583,7 +605,7 @@ impl<Q: BackendQ> SynthOf<Q> {
     }
 
     fn closed_voices(&self) -> bool {
-        self.cfg.voices.iter().any(|v| !v.conditions.is_empty())
+        self.cfg.closed_voices()
     }
 
     fn check_no_baked_voices(&self) -> Result<()> {
@@ -660,7 +682,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn normalization(&self) -> Normalize {
-        self.normalize
+        self.defaults.normalize
     }
 
     fn device_name(&self) -> String {
@@ -672,12 +694,27 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn voices(&self) -> Vec<String> {
-        self.voices.keys().cloned().collect()
+        let mut voices: Vec<String> =
+            self.voices.keys().chain(self.aliases.keys()).cloned().collect();
+        voices.sort();
+        voices.dedup();
+        voices
     }
 
     fn default_voice(&self) -> Option<String> {
-        let found = self.voices.get_key_value("default").or_else(|| self.voices.iter().next());
+        let built_in = self.cfg.voices.first().map(|v| v.name.as_str());
+        let found = (self.voices.get_key_value("default"))
+            .or_else(|| built_in.and_then(|name| self.voices.get_key_value(name)))
+            .or_else(|| self.voices.iter().next());
         self.defaults.voice.clone().or_else(|| found.map(|(name, _)| name.clone()))
+    }
+
+    fn add_voice_alias(&mut self, alias: &str, voice: &str) -> Result<()> {
+        if !self.voices.contains_key(voice) {
+            return Err(Error::UnknownVoice { name: voice.to_string(), known: self.voices() });
+        }
+        self.aliases.insert(alias.to_string(), voice.to_string());
+        Ok(())
     }
 
     fn supports_voice_cloning(&self) -> bool {
@@ -839,14 +876,13 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
     }
 
     fn session(&self, opts: &SpeechOptions, max_seq_len: usize) -> Result<Session> {
-        let (settings, normalize) = session_settings(&self.defaults, self.normalize, opts)?;
-        let mut session = self.session_at(&settings, max_seq_len)?;
-        session.normalize = normalize;
+        let settings = session_settings(&self.defaults, opts)?;
+        let session = self.session_at(&settings, max_seq_len)?;
         Ok(Session(Box::new(session)))
     }
 
     fn session_default(&self, opts: &SpeechOptions) -> Result<Session> {
-        let (settings, normalize) = session_settings(&self.defaults, self.normalize, opts)?;
+        let settings = session_settings(&self.defaults, opts)?;
         let tokens = settings.max_tokens_per_chunk.min(plan::MAX_FIT_TOKENS);
         let prompt = match self.voice_for(settings.voice.as_deref())? {
             Some((_, voice)) => voice.emb.dim(1usize)?,
@@ -855,8 +891,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         let seq_budget = prompt.max(plan::PROMPT_SEQ_HEADROOM)
             + tokens
             + plan::frame_budget(tokens, self.cfg.mimi.frame_rate);
-        let mut session = self.session_at(&settings, seq_budget)?;
-        session.normalize = normalize;
+        let session = self.session_at(&settings, seq_budget)?;
         Ok(Session(Box::new(session)))
     }
 
@@ -873,7 +908,7 @@ impl<Q: BackendQ> SynthApi for SynthOf<Q> {
         rng: Box<dyn crate::flow_lm::Rng + Send>,
     ) -> Result<SpeechStream> {
         let settings = resolve(&self.defaults, opts)?;
-        let normalize = opts.normalize.unwrap_or(self.normalize);
+        let normalize = settings.normalize;
         // Asked for timestamps a checkpoint cannot give, with no head known for it or one
         // outside it, a request fails before any audio: a mistake in setup shows at once.
         // Text they cannot be planned for is still spoken, without them, below.
@@ -2075,7 +2110,7 @@ impl SynthBuilder {
         normalize: impl Into<Normalize>,
     ) -> Self {
         Self {
-            config,
+            config: config.with_table_voices(),
             weights: weights.into(),
             normalize: normalize.into(),
             tokenizer_file: None,
@@ -2385,16 +2420,20 @@ impl SynthBuilder {
             mimi_enc,
             cfg: config,
             voices: BTreeMap::new(),
+            aliases: BTreeMap::new(),
             primed: Mutex::new(Recent::new()),
             defaults: Defaults {
-                voice: self.voice.clone(),
+                voice: self
+                    .voice
+                    .clone()
+                    .or_else(|| conditioned_voice(&self.config, &self.conditions)),
                 temperature: self.temperature,
                 seed: self.seed,
                 cfg_coef: self.cfg_coef,
                 max_tokens_per_chunk: self.max_tokens_per_chunk,
                 post_process: self.post_process.clone(),
+                normalize: self.normalize,
             },
-            normalize: self.normalize,
             conditioners,
             conditions: None,
             inline_decode,
@@ -2402,9 +2441,14 @@ impl SynthBuilder {
         };
 
         for (name, emb) in baked_voices {
-            synth
-                .voices
-                .insert(name, Voice { emb: emb.to::<Q::T>()?, null_emb: None, conditions: None });
+            // A voice without a prompt has no frames, and some backends cannot convert an empty
+            // tensor.
+            let emb = if emb.elem_count() == 0 {
+                Tensor::zeros(emb.dims().to_vec(), emb.device())?
+            } else {
+                emb.to::<Q::T>()?
+            };
+            synth.voices.insert(name, Voice { emb, null_emb: None, conditions: None });
         }
         synth.set_conditions(self.conditions.clone())?;
         for (name, path) in self.voices.iter() {
@@ -2483,10 +2527,16 @@ pub trait SynthApi: sealed::Sealed + Send + Sync {
     fn languages(&self) -> &[String];
 
     /// The voice a request that names none speaks in: the builder's [`SynthBuilder::voice`],
-    /// else `default` (a checkpoint's own `default-voice.safetensors`), else the first by name.
-    /// Decided per request, so a voice registered after the build counts. `None` when there
-    /// are no voices, and generation is then unconditioned.
+    /// else `default` (a checkpoint's own `default-voice.safetensors`), else the first voice
+    /// the config lists (see [`TTSConfig::table_voices`]), else the first by name. Decided per
+    /// request, so a voice registered after the build counts. `None` when there are no voices,
+    /// and generation is then unconditioned.
     fn default_voice(&self) -> Option<String>;
+
+    /// Speak `voice`, a registered voice, under the name `alias` as well, such as a built-in
+    /// voice under its name in a voice catalog. [`Self::voices`] lists it; a voice registered
+    /// under the same name wins.
+    fn add_voice_alias(&mut self, alias: &str, voice: &str) -> Result<()>;
 
     /// True if this checkpoint carries a speaker encoder, which voice cloning
     /// from raw audio requires.
@@ -2832,6 +2882,7 @@ mod tests {
             cfg_coef: None,
             max_tokens_per_chunk: 50,
             post_process: vec![],
+            normalize: Normalize::OFF,
         }
     }
 
@@ -2852,21 +2903,21 @@ mod tests {
     #[test]
     fn a_session_takes_the_normalization_it_is_given() {
         let english = Normalize::for_lang(Lang::En);
+        let base = Defaults { normalize: english, ..defaults() };
         let french = Normalize::for_lang(Lang::Fr);
         let opts = SpeechOptions { normalize: Some(french), ..Default::default() };
-        assert_eq!(session_settings(&defaults(), english, &opts).unwrap().1, french);
+        assert_eq!(session_settings(&base, &opts).unwrap().normalize, french);
         let plain = SpeechOptions::default();
-        assert_eq!(session_settings(&defaults(), english, &plain).unwrap().1, english);
+        assert_eq!(session_settings(&base, &plain).unwrap().normalize, english);
     }
 
     #[test]
     fn a_session_refuses_word_timestamps_rather_than_dropping_them() {
-        let normalize = Normalize::for_lang(Lang::En);
         for opts in [
             SpeechOptions { word_timestamps: true, ..Default::default() },
             SpeechOptions { alignment_probes: vec![(vec![], 0.0)], ..Default::default() },
         ] {
-            let err = session_settings(&defaults(), normalize, &opts).err().unwrap();
+            let err = session_settings(&defaults(), &opts).err().unwrap();
             assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
         }
     }
@@ -3002,6 +3053,14 @@ mod tests {
         assert!(stream.next().unwrap().is_err());
         assert!(stopped.load(Ordering::Acquire));
         assert!(stream.next().is_none());
+    }
+
+    #[test]
+    fn a_request_can_take_its_own_language() {
+        let builder = resolve(&defaults(), &SpeechOptions::default()).unwrap();
+        assert_eq!(builder.normalize, Normalize::OFF);
+        let french = SpeechOptions::default().normalize(Normalize::for_lang(Lang::Fr));
+        assert_eq!(resolve(&defaults(), &french).unwrap().normalize, Normalize::for_lang(Lang::Fr));
     }
 
     #[test]

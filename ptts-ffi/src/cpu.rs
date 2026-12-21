@@ -50,11 +50,14 @@ impl Engine {
             )?;
         let frame_rate = cfg.mimi.frame_rate;
         let has_alignment = cfg.alignment.is_some();
+        // A checkpoint that speaks only its built-in voices takes no voice file.
+        let voices =
+            if cfg.closed_voices() { vec![] } else { ptts::loader::checkpoint_voices(dir) };
         let mut builder = SynthBuilder::new(cfg, weights, Normalize::OFF)
             .tokenizer_file(dir.join("tokenizer.json"))
             .device(DeviceKind::Cpu)
             .quant(quant);
-        for (name, path) in ptts::loader::checkpoint_voices(dir) {
+        for (name, path) in voices {
             builder = builder.add_voice(name, path);
         }
         let synth = builder.build().map_err(|e| e.to_string())?;
