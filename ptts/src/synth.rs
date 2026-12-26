@@ -1149,13 +1149,13 @@ impl<Q: BackendQ> SessionOf<Q> {
 
         let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Result<Vec<f32>>>(PCM_QUEUE);
 
-        let (capture, mut emitter, word_rx, probe_rx) = match timestamps {
+        let (capture, mut emitter, word_rx, probe_rx, group_rx) = match timestamps {
             Some(timestamps) => {
-                let (capture, emitter, main, probes) =
+                let (capture, emitter, main, probes, groups) =
                     WordCapture::new(timestamps, self.sample_rate());
-                (Some(capture), Some(emitter), main, probes)
+                (Some(capture), Some(emitter), main, probes, Some(groups))
             }
-            None => (None, None, None, Vec::new()),
+            None => (None, None, None, Vec::new(), None),
         };
         let workers = if self.inline_decode {
             // One shared command queue (Metal): a second thread has no second execution
@@ -1216,7 +1216,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                         Frame::ChunkEnd(words) => {
                             // Everything before it is already decoded and out.
                             if let Some(emitter) = emitter.as_mut() {
-                                emitter.emit(words);
+                                emitter.emit(words, post.latency() - skip);
                             }
                             state = mimi_init.clone();
                             fade.restart();
@@ -1282,7 +1282,7 @@ impl<Q: BackendQ> SessionOf<Q> {
                     }
                     if let Some(words) = reset_after {
                         if let Some(emitter) = emitter.as_mut() {
-                            emitter.emit(words);
+                            emitter.emit(words, post.latency() - skip);
                         }
                         state = mimi_init.clone();
                         fade.restart();
@@ -1327,6 +1327,7 @@ impl<Q: BackendQ> SessionOf<Q> {
         Ok(SpeechStream {
             word_rx,
             probe_rx,
+            group_rx,
             rx: Some(pcm_rx),
             sample_rate: self.sample_rate(),
             failed: false,
@@ -1576,6 +1577,19 @@ struct Timestamps {
     probes: Vec<(Vec<AlignmentHead>, f64)>,
 }
 
+/// The end of a group of sentences, once all of its audio is in the stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupEnd {
+    /// The byte of the original text that speech can go on from. See [`TimestampPlan::group_ends`].
+    pub end: usize,
+    /// The samples of the stream up to here. Post-processing with latency holds the last few back,
+    /// so they can be more than the stream has given yet: the group is whole once it has.
+    pub samples: usize,
+    /// The words of [`SpeechStream::take_word_timestamps`] up to here. Counted, since a word moved
+    /// out of a pause can end after `samples`.
+    pub words: usize,
+}
+
 /// One set of heads, averaged and aligned on its own, with its own copy of the plan.
 struct Reader {
     /// The layer and the index into that layer's [`crate::transformer::AlignmentTap::heads`]
@@ -1600,19 +1614,37 @@ struct ChunkWords {
 struct WordEmitter {
     envelope: SpeechEnvelope,
     txs: Vec<std::sync::mpsc::Sender<WordTimestamp>>,
+    /// Where each chunk ends in the text, from the next one on; `None` inside a source word.
+    /// Known before synthesis, so a failed alignment does not lose them.
+    ends: std::vec::IntoIter<Option<usize>>,
+    end_tx: std::sync::mpsc::Sender<GroupEnd>,
+    samples: usize,
+    /// Whether the first reader is the stream's own, not a probe, and the words it has sent.
+    has_main: bool,
+    words: usize,
 }
 
 impl WordEmitter {
     fn push(&mut self, pcm: &[f32]) {
         self.envelope.push(pcm);
+        self.samples += pcm.len();
     }
 
-    fn emit(&mut self, chunk: ChunkWords) {
+    /// Ends a chunk. Its words go out before its end does. `held` is how many of its samples the
+    /// post-processing still holds back.
+    fn emit(&mut self, chunk: ChunkWords, held: usize) {
         for (reader, mut words) in chunk.by_reader {
             self.envelope.snap(&mut words);
+            if self.has_main && reader == 0 {
+                self.words += words.len();
+            }
             for word in words {
                 let _ = self.txs[reader].send(word);
             }
+        }
+        if let Some(end) = self.ends.next().flatten() {
+            let _ =
+                self.end_tx.send(GroupEnd { end, samples: self.samples + held, words: self.words });
         }
     }
 }
@@ -1627,14 +1659,15 @@ struct WordCapture {
 }
 
 type WordRx = std::sync::mpsc::Receiver<WordTimestamp>;
+type GroupRx = std::sync::mpsc::Receiver<GroupEnd>;
 
 impl WordCapture {
-    /// The capture, the emitter for audio at `sample_rate`, the main reader's receiver, and
-    /// the probes' in order.
+    /// The capture, the emitter for audio at `sample_rate`, the main reader's receiver, the
+    /// probes' in order, and the receiver of the groups' ends.
     fn new(
         timestamps: Timestamps,
         sample_rate: u32,
-    ) -> (Self, WordEmitter, Option<WordRx>, Vec<WordRx>) {
+    ) -> (Self, WordEmitter, Option<WordRx>, Vec<WordRx>, GroupRx) {
         let Timestamps { plan, main, probes } = timestamps;
         let mut taps = std::collections::BTreeMap::<usize, Vec<usize>>::new();
         for head in main.iter().chain(&probes).flat_map(|(heads, _)| heads) {
@@ -1662,8 +1695,17 @@ impl WordCapture {
             frame_seconds: plan.frame_seconds,
             frames: 0,
         };
-        let emitter = WordEmitter { envelope: SpeechEnvelope::new(sample_rate), txs };
-        (capture, emitter, main_rx, probe_rx)
+        let (end_tx, group_rx) = std::sync::mpsc::channel();
+        let emitter = WordEmitter {
+            envelope: SpeechEnvelope::new(sample_rate),
+            txs,
+            ends: plan.group_ends().into_iter(),
+            end_tx,
+            samples: 0,
+            has_main: main.is_some(),
+            words: 0,
+        };
+        (capture, emitter, main_rx, probe_rx, group_rx)
     }
 
     /// Align one chunk's attention rows. `emitted` is the number of frames whose audio
@@ -1933,7 +1975,7 @@ fn run_inline<Q: BackendQ>(
         }
         let words = finish_capture(&mut capture, &flow, eos.saw_eos(), emitted);
         if let Some(emitter) = emitter.as_mut() {
-            emitter.emit(words);
+            emitter.emit(words, post.latency() - skip);
         }
         mimi_state = mimi_init.clone();
         fade.restart();
@@ -1962,6 +2004,7 @@ fn run_inline<Q: BackendQ>(
 pub struct SpeechStream {
     word_rx: Option<std::sync::mpsc::Receiver<WordTimestamp>>,
     probe_rx: Vec<std::sync::mpsc::Receiver<WordTimestamp>>,
+    group_rx: Option<GroupRx>,
     /// `Option` so [`Drop`] can release it before joining: closing this receiver
     /// wakes a decoder blocked on output, which closes the latent receiver
     /// and wakes the backbone in turn.
@@ -1980,6 +2023,14 @@ impl SpeechStream {
     /// after consuming the PCM stream. Chunks without EOS produce no intervals.
     pub fn take_word_timestamps(&self) -> Vec<WordTimestamp> {
         self.word_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default()
+    }
+
+    /// Drain the ends of the groups of sentences whose audio is in the stream, in order. Speech
+    /// can stop there and go on from [`GroupEnd::end`] in another request. Needs word timestamps,
+    /// and like them is empty when the text cannot be planned for them. An end is here by the time
+    /// audio after it is, and a group's words are in [`Self::take_word_timestamps`] before it is.
+    pub fn take_group_ends(&self) -> Vec<GroupEnd> {
+        self.group_rx.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default()
     }
 
     /// As [`Self::take_word_timestamps`], for [`SpeechOptions::alignment_probes`]`[i]`.
@@ -2912,6 +2963,63 @@ mod tests {
     }
 
     #[test]
+    fn a_group_counts_its_word_that_ends_after_its_audio() {
+        let (word_tx, word_rx) = std::sync::mpsc::channel();
+        let (end_tx, group_rx) = std::sync::mpsc::channel();
+        let mut emitter = WordEmitter {
+            envelope: SpeechEnvelope::new(1000),
+            txs: vec![word_tx],
+            ends: vec![Some(5), None, Some(9)].into_iter(),
+            end_tx,
+            samples: 0,
+            has_main: true,
+            words: 0,
+        };
+        // Timed inside the pause, so it moves to the sound after it, which is shorter.
+        emitter.push(&[0.0; 600]);
+        emitter.push(&[0.5; 200]);
+        let word = WordTimestamp { word: "late".into(), start: 0.1, end: 0.5 };
+        emitter.emit(ChunkWords { by_reader: vec![(0, vec![word])] }, 0);
+        assert!(word_rx.recv().unwrap().end > 0.8);
+        assert_eq!(group_rx.try_recv(), Ok(GroupEnd { end: 5, samples: 800, words: 1 }));
+        // Speech cannot stop after a chunk that ends inside a source word.
+        emitter.push(&[0.5; 100]);
+        emitter.emit(ChunkWords::default(), 0);
+        assert!(group_rx.try_recv().is_err());
+        emitter.emit(ChunkWords::default(), 0);
+        assert_eq!(group_rx.try_recv(), Ok(GroupEnd { end: 9, samples: 900, words: 1 }));
+    }
+
+    #[test]
+    fn a_group_counts_the_samples_post_processing_holds_back() {
+        // Its limiter looks ahead.
+        let mut post = Chain::gain_compressor_limiter(1.0, 24_000);
+        let (mut skip, mut fade) = (post.latency(), FadeIn::new(24_000));
+        assert!(skip > 0);
+        let (end_tx, group_rx) = std::sync::mpsc::channel();
+        let mut emitter = WordEmitter {
+            envelope: SpeechEnvelope::new(24_000),
+            txs: vec![],
+            ends: vec![Some(1), Some(2)].into_iter(),
+            end_tx,
+            samples: 0,
+            has_main: false,
+            words: 0,
+        };
+        let mut given = 0;
+        for _ in 0..2 {
+            let pcm = finish_pcm(vec![0.1; 1920], &mut fade, &mut post, &mut skip);
+            given += pcm.len();
+            emitter.push(&pcm);
+            emitter.emit(ChunkWords::default(), post.latency() - skip);
+        }
+        let samples = group_rx.try_iter().map(|g| g.samples).collect::<Vec<_>>();
+        // The stream's last samples come when the chain is flushed, after the last end.
+        assert_eq!(samples, [1920, 3840]);
+        assert_eq!(given + post.latency(), 3840);
+    }
+
+    #[test]
     fn a_session_refuses_word_timestamps_rather_than_dropping_them() {
         for opts in [
             SpeechOptions { word_timestamps: true, ..Default::default() },
@@ -3016,6 +3124,7 @@ mod tests {
         let stream = SpeechStream {
             word_rx: None,
             probe_rx: Vec::new(),
+            group_rx: None,
             rx: Some(pcm_rx),
             sample_rate: 24000,
             failed: false,
@@ -3045,6 +3154,7 @@ mod tests {
         let mut stream = SpeechStream {
             word_rx: None,
             probe_rx: Vec::new(),
+            group_rx: None,
             rx: Some(rx),
             sample_rate: 24000,
             failed: false,

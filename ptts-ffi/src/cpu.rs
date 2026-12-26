@@ -7,10 +7,11 @@
 
 use crate::{PTTS_UNIT_CPU, PttsResult};
 use ptts::DurationDelta;
+use ptts::alignment::WordTimestamp;
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Normalize;
-use ptts::synth::{DeviceKind, Quant, SpeechOptions, Synth, SynthBuilder};
-use std::collections::HashMap;
+use ptts::synth::{DeviceKind, GroupEnd, Quant, SpeechOptions, Synth, SynthBuilder};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 /// Weight files tried in order, with the format each loads as.
@@ -146,7 +147,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, None)
+        self.speak_impl(text, sink, None, None)
     }
 
     pub fn speak_with_words(
@@ -155,7 +156,19 @@ impl Engine {
         sink: &mut dyn FnMut(&[f32]) -> bool,
         word_sink: &mut dyn FnMut(&str, f64, f64),
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, Some(word_sink))
+        self.speak_impl(text, sink, Some(word_sink), None)
+    }
+
+    /// As the Core ML engine's: `group_sink` gets the bytes of `text` a group of sentences took,
+    /// after their audio and words and before any audio of the next group.
+    pub fn speak_with_groups(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        word_sink: &mut dyn FnMut(&str, f64, f64),
+        group_sink: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<PttsResult, String> {
+        self.speak_impl(text, sink, Some(word_sink), Some(group_sink))
     }
 
     fn speak_impl(
@@ -163,6 +176,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
         mut word_sink: Option<&mut crate::WordSink<'_>>,
+        mut group_sink: Option<&mut dyn FnMut(usize, usize) -> bool>,
     ) -> Result<PttsResult, String> {
         // Said here: the library's message names Rust options, which a C caller does not have.
         if word_sink.is_some() && !self.has_alignment {
@@ -185,10 +199,36 @@ impl Engine {
         // The stream publishes a chunk's words when its audio is decoded, which can be several
         // frames before a slow listener has it, so each waits here for its last sample.
         let rate = self.synth.sample_rate() as f64;
-        let mut waiting = std::collections::VecDeque::new();
+        let mut pending = Pending::default();
+        let mut group_start = 0;
         // Dropping the stream on an early return stops generation.
         let mut cancelled = false;
         while let Some(pcm) = stream.next() {
+            // `pcm` may begin the next group, or be its failure: the stream has told of an end
+            // before it by now, and of the group's words before that. A caller that stops there
+            // has all it asked for, whatever comes after.
+            // Without a listener for groups their ends hold nothing up: words follow the audio.
+            if group_sink.is_some() {
+                pending.groups.extend(stream.take_group_ends());
+            }
+            pending.words.extend(stream.take_word_timestamps());
+            while let Some(sink) = group_sink.as_mut()
+                && let Some(group) = pending.groups.pop_front_if(|g| g.samples <= samples)
+            {
+                while let Some(word) = pending.next_word_of(&group) {
+                    if let Some(callback) = word_sink.as_mut() {
+                        callback(&word.word, word.start, word.end);
+                    }
+                }
+                cancelled = !sink(group_start, group.end);
+                group_start = group.end;
+                if cancelled {
+                    break;
+                }
+            }
+            if cancelled {
+                break;
+            }
             let pcm = pcm.map_err(|e| e.to_string())?;
             if pcm.is_empty() {
                 continue;
@@ -201,18 +241,28 @@ impl Engine {
             }
             // Words as their audio goes out, not all at the end, so they can be followed while
             // it plays and are not lost to a later stop.
-            if let Some(callback) = word_sink.as_mut() {
-                waiting.extend(stream.take_word_timestamps());
-                let heard = samples as f64 / rate + 1e-9;
-                while let Some(word) = waiting.pop_front_if(|w| w.end <= heard) {
+            // Words first: then the end of every group before them is here too.
+            pending.words.extend(stream.take_word_timestamps());
+            if group_sink.is_some() {
+                pending.groups.extend(stream.take_group_ends());
+            }
+            while let Some(word) = pending.next_word(samples as f64 / rate) {
+                if let Some(callback) = word_sink.as_mut() {
                     callback(&word.word, word.start, word.end);
                 }
             }
         }
-        if !cancelled && let Some(callback) = word_sink.as_mut() {
-            waiting.extend(stream.take_word_timestamps());
-            for word in waiting {
-                callback(&word.word, word.start, word.end);
+        if !cancelled {
+            pending.words.extend(stream.take_word_timestamps());
+            if let Some(callback) = word_sink.as_mut() {
+                for word in pending.words {
+                    callback(&word.word, word.start, word.end);
+                }
+            }
+            // The last group ends with the text, which is also all there is to say when the text
+            // could not be mapped to its groups.
+            if let Some(sink) = group_sink {
+                sink(group_start, text.len());
             }
         }
         Ok(PttsResult {
@@ -224,10 +274,136 @@ impl Engine {
     }
 }
 
+/// Words and ends of groups the stream has told of and the caller has not heard of yet.
+#[derive(Default)]
+struct Pending {
+    words: VecDeque<WordTimestamp>,
+    groups: VecDeque<GroupEnd>,
+    /// Words given to the caller so far.
+    sent: usize,
+}
+
+impl Pending {
+    /// The next word whose audio is within the first `heard` seconds. Never one behind the end of
+    /// a group the caller has not heard of: it can stop there, and has not heard that word.
+    fn next_word(&mut self, heard: f64) -> Option<WordTimestamp> {
+        if self.groups.front().is_some_and(|group| self.sent >= group.words) {
+            return None;
+        }
+        let word = self.words.pop_front_if(|w| w.end <= heard + 1e-9)?;
+        self.sent += 1;
+        Some(word)
+    }
+
+    /// The next word left of `group`, whose audio is out. One that was moved out of a pause can
+    /// end after it.
+    fn next_word_of(&mut self, group: &GroupEnd) -> Option<WordTimestamp> {
+        if self.sent >= group.words {
+            return None;
+        }
+        let word = self.words.pop_front()?;
+        self.sent += 1;
+        Some(word)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PTTS_UNIT_ANE;
+
+    #[test]
+    fn words_stay_on_their_side_of_the_end_of_a_group() {
+        let word = |name: &str, start, end| WordTimestamp { word: name.into(), start, end };
+        // `late` ends after its group's audio; `next` has no length and lies on the boundary.
+        let mut pending = Pending {
+            words: [word("in", 0.0, 0.5), word("late", 0.8, 1.2), word("next", 1.0, 1.0)].into(),
+            groups: [GroupEnd { end: 7, samples: 24_000, words: 2 }].into(),
+            sent: 0,
+        };
+        let name = |word: Option<WordTimestamp>| word.map(|w| w.word);
+        assert_eq!(name(pending.next_word(1.0)).as_deref(), Some("in"));
+        assert_eq!(pending.next_word(1.0), None);
+        let group = pending.groups.pop_front().unwrap();
+        assert_eq!(name(pending.next_word_of(&group)).as_deref(), Some("late"));
+        assert_eq!(pending.next_word_of(&group), None);
+        assert_eq!(name(pending.next_word(1.0)).as_deref(), Some("next"));
+
+        // Even when nothing of the group is left to say, the next one waits for its end.
+        let mut pending = Pending {
+            words: [word("next", 1.0, 1.0)].into(),
+            groups: [GroupEnd { end: 7, samples: 24_000, words: 2 }].into(),
+            sent: 2,
+        };
+        assert_eq!(pending.next_word(1.0), None);
+
+        // Nobody asked for groups: a word waits for its own audio and for nothing else.
+        let mut pending = Pending { words: [word("late", 0.8, 1.2)].into(), ..Default::default() };
+        assert_eq!(pending.next_word(1.0), None);
+        assert_eq!(name(pending.next_word(1.2)).as_deref(), Some("late"));
+    }
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_CHECKPOINT pointing to an English Phonon checkpoint"]
+    fn checkpoint_stops_at_the_end_of_a_group_and_goes_on_from_it() {
+        let dir = std::env::var_os("PTTS_TEST_CHECKPOINT").unwrap();
+        let mut engine = Engine::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
+        engine.set_seed(42);
+        let sentence = "We walked along the river for a long while, talking about 🌅 $2. ";
+        let text = sentence.repeat(6);
+        let seconds = |samples: usize| samples as f64 / 24_000.0;
+
+        // All at once: the groups cover the text, and each word is in the audio of its group.
+        let (samples, words) = (std::cell::Cell::new(0), std::cell::RefCell::new(vec![]));
+        let (mut groups, mut last) = (vec![], 0.0);
+        engine
+            .speak_with_groups(
+                &text,
+                &mut |pcm| {
+                    samples.set(samples.get() + pcm.len());
+                    true
+                },
+                &mut |_, start, end| words.borrow_mut().push((start, end)),
+                &mut |start, end| {
+                    let heard = seconds(samples.get()) + 1e-6;
+                    assert!(!words.borrow().is_empty());
+                    assert!(words.borrow_mut().drain(..).all(|(s, _)| s >= last && s <= heard));
+                    last = seconds(samples.get()) - 1e-6;
+                    groups.push((start, end));
+                    true
+                },
+            )
+            .unwrap();
+        assert!(groups.len() > 1, "{groups:?}");
+        assert_eq!((groups[0].0, groups.last().unwrap().1), (0, text.len()));
+        assert!(groups.windows(2).all(|g| g[0].1 == g[1].0));
+        assert!(words.borrow().is_empty());
+
+        // One group for each call: the same groups, and no audio after the stop.
+        let (mut offset, mut resumed) = (0, vec![]);
+        while offset < text.len() {
+            let (heard, mut end) = (std::cell::Cell::new(0), None);
+            let result = engine
+                .speak_with_groups(
+                    &text[offset..],
+                    &mut |pcm| {
+                        heard.set(heard.get() + pcm.len());
+                        true
+                    },
+                    &mut |_, _, _| {},
+                    &mut |start, stop| {
+                        assert_eq!(start, 0);
+                        assert!(end.replace((stop, heard.get())).is_none());
+                        false
+                    },
+                )
+                .unwrap();
+            let (stop, at) = end.unwrap();
+            assert_eq!((at, at), (heard.get(), result.samples));
+            resumed.push((offset, offset + stop));
+            offset += stop;
+        }
+        assert_eq!(resumed, groups);
+    }
 
     #[test]
     #[ignore = "requires PTTS_TEST_CHECKPOINT pointing to an English Phonon checkpoint"]
@@ -270,6 +446,7 @@ mod tests {
         engine.set_voice("free").unwrap();
         engine.set_duration_delta(-0.4).unwrap();
     }
+    use crate::PTTS_UNIT_ANE;
 
     #[test]
     #[ignore = "requires PTTS_TEST_CHECKPOINT pointing to an English Phonon checkpoint"]
