@@ -6,9 +6,11 @@
 //! in `voices/` or `embeddings/`, or as `default-voice.safetensors`.
 
 use crate::{PTTS_UNIT_CPU, PttsResult};
+use ptts::DurationDelta;
 use ptts::checkpoint::read_config;
 use ptts::preprocess::Normalize;
 use ptts::synth::{DeviceKind, Quant, SpeechOptions, Synth, SynthBuilder};
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Weight files tried in order, with the format each loads as.
@@ -19,6 +21,10 @@ pub struct Engine {
     /// Whether the config names the head word timestamps read. This engine takes a folder, so
     /// the heads known for published checkpoints, by their Hub name, do not apply.
     has_alignment: bool,
+    /// Whether the model was trained with `duration_delta`.
+    has_duration_delta: bool,
+    /// Built-in voices with a `duration_delta` of their own, which no other value replaces.
+    fixed_rate_voices: Vec<String>,
     synth: Synth,
     voices: Vec<String>,
     languages: Vec<String>,
@@ -50,6 +56,11 @@ impl Engine {
             )?;
         let frame_rate = cfg.mimi.frame_rate;
         let has_alignment = cfg.alignment.is_some();
+        let has_duration_delta = DurationDelta::config_in(&cfg).is_some();
+        let fixed_rate_voices = (cfg.voices.iter())
+            .filter(|v| v.conditions.contains_key("duration_delta"))
+            .map(|v| v.name.clone())
+            .collect();
         // A checkpoint that speaks only its built-in voices takes no voice file.
         let voices =
             if cfg.closed_voices() { vec![] } else { ptts::loader::checkpoint_voices(dir) };
@@ -64,6 +75,8 @@ impl Engine {
         let frame_size = (synth.sample_rate() as f64 / frame_rate).round() as usize;
         Ok(Self {
             has_alignment,
+            has_duration_delta,
+            fixed_rate_voices,
             voices: synth.voices(),
             languages: synth.languages().to_vec(),
             voice: synth.default_voice(),
@@ -103,12 +116,22 @@ impl Engine {
         Ok(())
     }
 
-    /// Sample at `temperature`, already checked, from the next utterance on.
-    /// Core ML bundles only for now: this engine fixes the conditions when it loads.
-    pub fn set_duration_delta(&mut self, _value: f32) -> Result<(), String> {
-        Err("changing duration_delta is not supported on the CPU engine yet".into())
+    /// Speak at another rate from the next utterance on. The voice is primed again then.
+    pub fn set_duration_delta(&mut self, value: f32) -> Result<(), String> {
+        if !value.is_finite() {
+            return Err(format!("duration_delta must be finite, got {value}"));
+        }
+        if !self.has_duration_delta {
+            return Err("this checkpoint has no duration_delta".into());
+        }
+        if self.voice.as_ref().is_some_and(|voice| self.fixed_rate_voices.contains(voice)) {
+            return Err("this voice carries its own duration_delta".into());
+        }
+        let conditions = HashMap::from([("duration_delta".to_owned(), value.to_string())]);
+        self.synth.set_conditions(conditions).map_err(|e| e.to_string())
     }
 
+    /// Sample at `temperature`, already checked, from the next utterance on.
     pub fn set_temperature(&mut self, temperature: f32) {
         self.temperature = Some(temperature);
     }
@@ -205,6 +228,48 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::PTTS_UNIT_ANE;
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_CHECKPOINT pointing to an English Phonon checkpoint"]
+    fn checkpoint_changes_its_rate_without_a_reload() {
+        let dir = std::env::var_os("PTTS_TEST_CHECKPOINT").unwrap();
+        let mut engine = Engine::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
+        engine.set_seed(42);
+        let text = "We walked along the river for a long while, talking about nothing. ".repeat(3);
+        let mut samples = |delta: f32| {
+            engine.set_duration_delta(delta).unwrap();
+            engine.speak(&text, &mut |_| true).unwrap().samples
+        };
+        let (fast, usual, slow, again) = (samples(-0.4), samples(0.0), samples(0.4), samples(-0.4));
+        assert!(fast < usual && usual < slow, "{fast} {usual} {slow}");
+        assert_eq!(fast, again);
+        assert!(engine.set_duration_delta(f32::NAN).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_CHECKPOINT pointing to an English Phonon checkpoint"]
+    fn checkpoint_voice_with_its_own_rate_refuses_another() {
+        let from = std::path::PathBuf::from(std::env::var_os("PTTS_TEST_CHECKPOINT").unwrap());
+        let dir = std::env::temp_dir().join(format!("ptts-fixed-rate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["model.q8.gguf", "tokenizer.json"] {
+            std::fs::copy(from.join(name), dir.join(name)).unwrap();
+        }
+        let config = std::fs::read_to_string(from.join("config.json")).unwrap();
+        let mut config: serde_json::Value = serde_json::from_str(&config).unwrap();
+        config["voices"] = serde_json::json!([
+            {"name": "fixed", "conditions": {"duration_delta": "0.0"}},
+            {"name": "free", "conditions": {}},
+        ]);
+        std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
+        let engine = Engine::open(&dir, PTTS_UNIT_CPU, "en");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut engine = engine.unwrap();
+        engine.set_voice("fixed").unwrap();
+        assert!(engine.set_duration_delta(-0.4).unwrap_err().contains("its own"));
+        engine.set_voice("free").unwrap();
+        engine.set_duration_delta(-0.4).unwrap();
+    }
 
     #[test]
     #[ignore = "requires PTTS_TEST_CHECKPOINT pointing to an English Phonon checkpoint"]

@@ -360,7 +360,7 @@ fn check_temperature(temperature: f32) -> Result<(), String> {
 
 /// Change the speaking rate from the next `ptts_speak` on, on a checkpoint that takes
 /// `duration_delta`: negative is faster, 0 the model's own pace. -0.4 to 0.4 is the useful range.
-/// Returns false for a value that is not finite, a bundle without the data, or the CPU engine;
+/// Returns false for a value that is not finite or a model without the data;
 /// see `ptts_last_error`.
 ///
 /// # Safety
