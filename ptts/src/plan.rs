@@ -182,9 +182,20 @@ impl Chunk {
     }
 }
 
+/// Keep original byte offsets before normalization erases line breaks.
+pub(crate) fn paragraphs(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.split(['\r', '\n'])
+        .scan(0, |offset, line| {
+            let start = *offset;
+            *offset += line.len() + 1;
+            Some((start, line))
+        })
+        .filter(|(_, line)| !line.trim().is_empty())
+}
+
 /// Split `text` into chunks the way every frontend does.
 ///
-/// The whole input is normalized first, since that rewrites the characters the sentence
+/// Each paragraph is normalized separately, since that rewrites the characters the sentence
 /// splitter looks for. Then whole sentences are grouped into chunks of up to `max_tokens`
 /// tokens ([`split_into_best_sentences`]); a single sentence longer than that stays one chunk.
 /// Each chunk is then prepared and tokenized on its own.
@@ -195,11 +206,13 @@ pub fn chunks(
     max_tokens: usize,
     frame_rate: f64,
 ) -> Result<Vec<Chunk>> {
-    let text = normalize.apply(text);
-    let chunks = split_into_best_sentences(tokenizer, &text, Some(max_tokens))?
-        .into_iter()
-        .map(|text| Chunk::new(text, tokenizer, frame_rate))
-        .collect::<Result<Vec<_>>>()?;
+    let mut chunks = Vec::new();
+    for (_, paragraph) in paragraphs(text) {
+        let normalized = normalize.apply(paragraph);
+        for sentence in split_into_best_sentences(tokenizer, &normalized, Some(max_tokens))? {
+            chunks.push(Chunk::new(sentence, tokenizer, frame_rate)?);
+        }
+    }
     if chunks.is_empty() {
         return Err(Error::invalid_argument("nothing to synthesize: the text is empty"));
     }
@@ -447,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn chunks_normalize_the_whole_text_first() {
+    fn chunks_normalize_before_splitting_sentences() {
         let tok = Words::default();
         let en = Normalize::for_lang(crate::preprocess::Lang::En);
         let chunks = chunks(&tok, "mail a@b now", en, 50, 12.5).unwrap();
