@@ -115,6 +115,10 @@ keep its `PhononTTS` open.
 
 #### Word timestamps
 
+For highlighting during long sentences, [speakProgressive](../ptts/README.md#early-word-estimates)
+adds early UTF-8 ranges and a group-end callback. Kotlin string indices count UTF-16 units.
+Use the original UTF-8 bytes to interpret the ranges.
+
 Build `libptts_ffi.so` and copy `PhononTTS.kt` from the same revision. The model folder's `config.json` must have `alignment`: published checkpoints do not carry it yet, so add the line [`ptts/README.md`](../ptts/README.md#which-attention-head) gives for yours, or the call fails before any audio. `speakWithWordTimestamps` streams audio and passes estimated original-text intervals in seconds to `onWord` as the speech goes, each after its audio. Cancelling the audio callback keeps the words already passed and sends no more. A chunk without an end-of-speech signal has no intervals.
 
 ```kotlin

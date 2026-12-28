@@ -92,6 +92,27 @@ let words = stream.take_word_timestamps();
 
 The drain returns completed intervals in audio order. If you drain during playback, drain again after the last audio block. A normalized phrase can share one original-text interval. Chunks that exhaust their frame budget without EOS have no timestamps. Custom tokenizers must implement `Tokenizer::alignment_pieces`.
 
+### Early word estimates
+
+For highlighting during long sentences, use `ptts_speak_progressive` in C or
+`speakProgressive` in Swift and Kotlin. The preview callback receives a half-open
+UTF-8 byte range in the original input and start and end times in seconds from
+the beginning of the request. Audio through that end has already been delivered.
+Previews may skip words, including the last word of a chunk.
+
+Keep the final word callback separate. At each group end replace the estimates
+in that byte range with the final words received for the group. Remove estimates
+even if there are no final words. Clear outstanding estimates on cancellation or error.
+
+In Rust, enable both `word_timestamps` and `provisional_words`. The lower-level
+`take_provisional_words()` drain returns shifted estimates directly from the model.
+Buffer them until their audio is available and apply `SpeechEnvelope::snap` as
+in `ptts-ffi/src/cpu.rs`.
+
+To measure timing accuracy and throughput with English models containing Teddy,
+set `PTTS_TEST_CHECKPOINT` and (on macOS) `PTTS_TEST_BUNDLE`, then run
+`cargo test --release -p ptts-ffi --lib progressive_tests -- --ignored --test-threads=1 --nocapture`.
+
 ### Which attention head
 
 Timestamps come from one flow-LM attention head, which differs between checkpoints, and a shift in seconds added to every word, since a head's attention runs ahead of the audio by a steady amount. A checkpoint names them in its `config.json`:

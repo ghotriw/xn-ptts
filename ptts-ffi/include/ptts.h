@@ -51,6 +51,14 @@ typedef bool (*PttsGroupEndFn)(size_t start, size_t end, void *user);
 bool ptts_speak_with_groups(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
                             PttsWordTimestampFn word_cb, PttsGroupEndFn group_cb,
                             void *user, PttsResult *out);
+/// Optional early estimates. [first, last) addresses the original UTF-8 bytes.
+/// Times in seconds never extend beyond delivered audio. At group end replace
+/// all estimates in that range with word_cb results, discarding unmatched ones.
+/// Discard outstanding estimates on cancellation or error.
+typedef void (*PttsPreviewFn)(size_t first, size_t last, double start, double end, void *user);
+bool ptts_speak_progressive(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
+                            PttsWordTimestampFn word_cb, PttsGroupEndFn group_cb,
+                            PttsPreviewFn preview_cb, void *user, PttsResult *out);
 /// NUL-separated voice names, ending in a second NUL. Borrowed.
 const char *ptts_voices(const PttsHandle *h);
 bool ptts_set_voice(PttsHandle *h, const char *name);

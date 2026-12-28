@@ -115,8 +115,25 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
         text: String, onAudio: (FloatArray) -> Boolean, onWord: (WordTimestamp) -> Unit
     ): Result = speakImpl(text, onAudio, onWord)
 
+    /** UTF-8 byte ranges, end exclusive. Replace all estimates with final words at group end.
+     * Discard outstanding estimates on cancellation or failure. */
+    fun speakProgressive(
+        text: String, onAudio: (FloatArray) -> Boolean, onWord: (WordTimestamp) -> Unit,
+        onPreview: (Long, Long, Double, Double) -> Unit, onGroupEnd: (Long, Long) -> Boolean
+    ): Result = speakImpl(text, onAudio, onWord, Lib.PreviewFn { a, b, start, end, _ ->
+        if (thrown == null) {
+            try { onPreview(a, b, start, end) } catch (t: Throwable) { thrown = t }
+        }
+    }, Lib.GroupFn { a, b, _ ->
+        try { thrown == null && onGroupEnd(a, b) } catch (t: Throwable) {
+            thrown = t
+            false
+        }
+    })
+
     private fun speakImpl(
-        text: String, onAudio: (FloatArray) -> Boolean, onWord: ((WordTimestamp) -> Unit)?
+        text: String, onAudio: (FloatArray) -> Boolean, onWord: ((WordTimestamp) -> Unit)?,
+        preview: Lib.PreviewFn? = null, group: Lib.GroupFn? = null
     ): Result {
         this.onAudio = onAudio
         thrown = null
@@ -124,6 +141,9 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
         this.onWord = onWord
         val ok = try {
             if (onWord == null) lib.ptts_speak(open(), text, onFrame, null, out)
+            else if (preview != null) lib.ptts_speak_progressive(
+                open(), text, onFrame, wordCallback, group, preview, null, out
+            )
             else lib.ptts_speak_with_words(open(), text, onFrame, wordCallback, null, out)
         } finally {
             this.onWord = null
@@ -165,6 +185,16 @@ class PhononTTS(modelDir: String, lang: String) : AutoCloseable {
         fun ptts_speak_with_words(
             h: Pointer, text: String, audio: FrameFn, word: WordFn, user: Pointer?, out: Result
         ): Byte
+        fun ptts_speak_progressive(
+            h: Pointer, text: String, audio: FrameFn, word: WordFn, group: GroupFn?,
+            preview: PreviewFn, user: Pointer?, out: Result
+        ): Byte
+        fun interface GroupFn : Callback {
+            fun invoke(first: Long, last: Long, user: Pointer?): Boolean
+        }
+        fun interface PreviewFn : Callback {
+            fun invoke(first: Long, last: Long, start: Double, end: Double, user: Pointer?)
+        }
         fun interface WordFn : Callback {
             fun invoke(text: Pointer, start: Double, end: Double, user: Pointer?)
         }

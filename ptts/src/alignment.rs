@@ -106,35 +106,58 @@ pub fn align_attention(
             "alignment needs nonempty text pieces and one probability per piece per frame",
         ));
     }
-    let n = pieces.len();
-    // What skipping a piece costs the path: a word start dear, punctuation and the rest of a
-    // word cheap. From the English prototype; halving or doubling each moved the 90th
-    // percentile error by under 10 ms on English, French, German, Korean, Finnish and Polish,
-    // with the calibrated heads.
-    let mut skip_cost = Vec::with_capacity(n);
-    for piece in pieces {
-        let body = piece.trim_start_matches('▁');
-        let cost = if piece.starts_with('▁') {
-            0.55
-        } else if body.chars().all(|c| "!?.,;:…".contains(c)) {
-            0.02
-        } else {
-            0.06
-        };
-        skip_cost.push(cost);
+    let mut search = Search::new(pieces);
+    for row in rows {
+        search.push(row);
     }
-    let mut prefix = vec![0.0f32; n + 1];
-    for i in 0..n {
-        prefix[i + 1] = prefix[i] + skip_cost[i];
+    Ok(intervals(pieces, &search.path(), frame_seconds))
+}
+
+#[derive(Clone)]
+struct Search {
+    prefix: Vec<f32>,
+    scores: Vec<f32>,
+    back: Vec<Vec<usize>>,
+    sent: usize,
+    completed: usize,
+}
+
+impl Search {
+    fn new(pieces: &[String]) -> Self {
+        let n = pieces.len();
+        // What skipping a piece costs the path: a word start dear, punctuation and the rest of a
+        // word cheap. From the English prototype; halving or doubling each moved the 90th
+        // percentile error by under 10 ms on English, French, German, Korean, Finnish and Polish,
+        // with the calibrated heads.
+        let mut skip_cost = Vec::with_capacity(n);
+        for piece in pieces {
+            let body = piece.trim_start_matches('▁');
+            let cost = if piece.starts_with('▁') {
+                0.55
+            } else if body.chars().all(|c| "!?.,;:…".contains(c)) {
+                0.02
+            } else {
+                0.06
+            };
+            skip_cost.push(cost);
+        }
+        let mut prefix = vec![0.0f32; n + 1];
+        for i in 0..n {
+            prefix[i + 1] = prefix[i] + skip_cost[i];
+        }
+
+        Self { prefix, scores: Vec::new(), back: Vec::new(), sent: 0, completed: 0 }
     }
 
-    let neg = f32::NEG_INFINITY;
-    let mut scores = vec![neg; n];
-    scores[0] = rows[0][0].max(1e-12).ln();
-    let mut back = Vec::with_capacity(rows.len().saturating_sub(1));
-    for row in rows.iter().skip(1) {
-        let previous = scores;
-        scores = vec![neg; n];
+    fn push(&mut self, row: &[f32]) {
+        let n = row.len();
+        let neg = f32::NEG_INFINITY;
+        let previous = std::mem::replace(&mut self.scores, vec![neg; n]);
+        if previous.is_empty() {
+            self.scores[0] = row[0].max(1e-12).ln();
+            return;
+        }
+        let prefix = &self.prefix;
         let mut parent = vec![0; n];
         for j in 0..n {
             let mut best = neg;
@@ -148,26 +171,37 @@ pub fn align_attention(
                 }
             }
             parent[j] = best_i;
-            scores[j] = best + row[j].max(1e-12).ln();
+            self.scores[j] = best + row[j].max(1e-12).ln();
         }
-        back.push(parent);
-    }
-    let mut state = (0..n).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap_or(0);
-    let mut path = vec![state; rows.len()];
-    for t in (1..rows.len()).rev() {
-        state = back[t - 1][state];
-        path[t - 1] = state;
+        self.back.push(parent);
     }
 
+    fn path(&self) -> Vec<usize> {
+        let scores = &self.scores;
+        let n = scores.len();
+        let back = &self.back;
+        let mut state = (0..n).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap_or(0);
+        let mut path = vec![state; back.len() + 1];
+        for t in (1..=back.len()).rev() {
+            state = back[t - 1][state];
+            path[t - 1] = state;
+        }
+
+        path
+    }
+}
+
+fn intervals(pieces: &[String], path: &[usize], frame_seconds: f64) -> Vec<WordTimestamp> {
+    let n = pieces.len();
     let used = path.len();
-
+    // The path is monotone, so each token occupies a single run.
     let mut observed = vec![None; n];
-    for (i, center) in observed.iter_mut().enumerate() {
-        let frames: Vec<usize> =
-            path.iter().enumerate().filter_map(|(f, &p)| (p == i).then_some(f)).collect();
-        if !frames.is_empty() {
-            *center = Some(frames.iter().sum::<usize>() as f64 / frames.len() as f64);
+    let mut first = 0;
+    for (i, &token) in path.iter().enumerate() {
+        if i > 0 && path[i - 1] != token {
+            first = i;
         }
+        observed[token] = Some((first + i) as f64 / 2.0);
     }
     let known: Vec<usize> = observed.iter().enumerate().filter_map(|(i, x)| x.map(|_| i)).collect();
     let mut centers = vec![0.0; n];
@@ -223,12 +257,12 @@ pub fn align_attention(
         }
         out[i].end = out[i].end.max(out[i].start);
     }
-    let duration = rows.len() as f64 * frame_seconds;
+    let duration = used as f64 * frame_seconds;
     for word in &mut out {
         word.start = word.start.min(duration);
         word.end = word.end.max(word.start).min(duration);
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
@@ -513,6 +547,7 @@ use crate::tts_model::prepare_text_prompt;
 /// Source mappings for a sequence of chunks, in audio order.
 #[derive(Clone)]
 pub struct TimestampPlan {
+    search: Option<Search>,
     text: String,
     pub(crate) frame_seconds: f64,
     chunks: std::collections::VecDeque<(Vec<String>, Sources)>,
@@ -614,6 +649,7 @@ impl TimestampPlan {
                 pending: None,
                 cut_off: None,
                 shift: 0.0,
+                search: None,
             },
         ))
     }
@@ -626,6 +662,65 @@ impl TimestampPlan {
         self
     }
 
+    /// Feed consecutive attention rows for this chunk. Returns new provisional
+    /// UTF-8 ranges with absolute times. Finish with the same rows, even on missing EOS.
+    pub fn preview(
+        &mut self,
+        row: &[f32],
+        offset: f64,
+    ) -> Vec<(std::ops::Range<usize>, WordTimestamp)> {
+        let Some((pieces, sources)) = self.chunks.front() else { return vec![] };
+        if row.is_empty() || row.len() != pieces.len() {
+            return vec![];
+        }
+        let search = self.search.get_or_insert_with(|| Search::new(pieces));
+        search.push(row);
+        let frames = search.back.len() + 1;
+        if frames < 6 || !frames.is_multiple_of(2) {
+            return vec![];
+        }
+        let path = search.path();
+        // Require a later word to have been reached four frames ago.
+        let reached = path[frames - 5];
+        let complete = pieces
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(reached)
+            .filter(|(_, p)| p.starts_with('▁'))
+            .count();
+        if complete <= search.completed || complete >= sources.len() {
+            return vec![];
+        }
+        search.completed = complete;
+        let mut aligned = intervals(pieces, &path, self.frame_seconds);
+        if aligned.len() != sources.len() {
+            return vec![];
+        }
+        shift_words(&mut aligned, self.shift, frames as f64 * self.frame_seconds);
+        let mut pending = None;
+        let mut cut = self.cut_off.clone().or_else(|| self.pending.as_ref().map(|p| p.0.clone()));
+        let mut result = vec![];
+        let spans = aligned.into_iter().zip(sources).take(complete).filter_map(|(w, source)| {
+            if let Some(c) = cut.as_mut().filter(|c| overlap(c, source)) {
+                c.start = c.start.min(source.start);
+                c.end = c.end.max(source.end);
+                return None;
+            }
+            Some((source.clone(), offset + w.start, offset + w.end))
+        });
+        emit_words(&mut pending, spans, sources.get(complete), |span, start, end| {
+            if span.start >= search.sent {
+                search.sent = span.end;
+                result.push((
+                    span.clone(),
+                    WordTimestamp { word: self.text[span].to_owned(), start, end },
+                ));
+            }
+        });
+        result
+    }
+
     /// Consume one chunk. Without EOS the model may never have spoken its suffix.
     pub fn finish_chunk(
         &mut self,
@@ -633,6 +728,7 @@ impl TimestampPlan {
         offset: f64,
         saw_eos: bool,
     ) -> Result<Vec<WordTimestamp>, String> {
+        let search = self.search.take();
         let (pieces, sources) = self.chunks.pop_front().ok_or("no timestamp chunk remaining")?;
         let next = self.chunks.front().and_then(|(_, spans)| spans.first());
         if !saw_eos {
@@ -650,8 +746,12 @@ impl TimestampPlan {
                 });
             return Ok(Vec::new());
         }
-        let mut aligned =
-            align_attention(&pieces, rows, self.frame_seconds).map_err(|e| e.to_string())?;
+        let mut aligned = match search {
+            Some(search) if search.back.len() + 1 == rows.len() => {
+                intervals(&pieces, &search.path(), self.frame_seconds)
+            }
+            _ => align_attention(&pieces, rows, self.frame_seconds).map_err(|e| e.to_string())?,
+        };
         if aligned.len() != sources.len() {
             return Err("alignment and source word counts differ".into());
         }
@@ -786,6 +886,51 @@ mod mapping_tests {
     }
 
     #[test]
+    fn previews_wait_for_the_next_word_and_leave_final_alignment_intact() {
+        let pieces: Vec<String> = ["▁é", "▁two", "▁three"].map(String::from).into();
+        let mut plan = TimestampPlan {
+            text: "é two three".into(),
+            frame_seconds: 0.08,
+            shift: 0.15,
+            search: None,
+            pending: None,
+            cut_off: None,
+            chunks: [(pieces.clone(), vec![0..2, 3..6, 7..12])].into(),
+        };
+        let mut baseline = plan.clone();
+        let mut rows = vec![];
+        let mut early = vec![];
+        let expected = [0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2];
+        for (i, token) in expected.into_iter().enumerate() {
+            let mut row = vec![0.001; 3];
+            row[token] = 1.;
+            early.extend(plan.preview(&row, 1.));
+            rows.push(row);
+            if i < 7 {
+                assert!(early.is_empty())
+            }
+            if i < 13 {
+                assert!(early.len() <= 1)
+            }
+        }
+        assert_eq!(plan.search.as_ref().unwrap().path(), expected);
+        assert_eq!(early.iter().map(|p| p.0.clone()).collect::<Vec<_>>(), [0..2, 3..6]);
+        for cut in [false, true] {
+            let mut shared = baseline.clone();
+            if cut {
+                shared.cut_off = Some(0..2)
+            } else {
+                shared.pending = Some((0..2, 0., 0.5))
+            }
+            let spans = rows.iter().flat_map(|r| shared.preview(r, 1.)).collect::<Vec<_>>();
+            assert_eq!(spans.len(), 1);
+            assert_eq!(spans[0].0, 3..6);
+            assert!(shared.finish_chunk(&rows, 1., false).unwrap().is_empty());
+        }
+        assert_eq!(plan.finish_chunk(&rows, 1., true), baseline.finish_chunk(&rows, 1., true));
+    }
+
+    #[test]
     fn paragraphs_preserve_utf8_resume_offsets_in_both_plans() {
         let text = "\nCafé noir\r\n  \nNext line\rEnd\n";
         let en = Normalize::for_lang(crate::preprocess::Lang::En);
@@ -884,6 +1029,7 @@ mod mapping_tests {
             text: "unfinished next".into(),
             frame_seconds: 0.08,
             shift: 0.0,
+            search: None,
             pending: Some((0..10, 0.0, 0.3)),
             cut_off: None,
             chunks: [
@@ -905,6 +1051,7 @@ mod mapping_tests {
             text: "unfinished next".into(),
             frame_seconds: 0.08,
             shift: 0.0,
+            search: None,
             pending: None,
             cut_off: None,
             chunks: [(vec!["▁a".into()], vec![first]), (vec!["▁b".into()], vec![second])].into(),
