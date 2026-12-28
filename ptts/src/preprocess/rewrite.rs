@@ -19,6 +19,7 @@ mod numbers;
 mod phones;
 mod times;
 mod tlds;
+mod uppercase;
 mod urls;
 
 pub(super) use currency::is_symbol as is_currency_symbol;
@@ -53,6 +54,8 @@ const RULES: &[Rule] = &[
     Rule { name: "abbreviations", rewrite: abbreviations::abbreviations, default: true },
     Rule { name: "elongations", rewrite: elongations::elongations, default: true },
     Rule { name: "local-dates", rewrite: local_dates::local_dates, default: true },
+    // Needs the words around the one it reads, so `rewrite_text` runs it; the row is its name.
+    Rule { name: "uppercase", rewrite: |_, _| None, default: true },
     // Claims only a whole text, in `rewrite_text`, never a word.
     Rule { name: "letters", rewrite: |_, _| None, default: true },
     Rule { name: "phones", rewrite: phones::phones, default: false },
@@ -372,7 +375,13 @@ pub(super) fn rewrite_text(
         emit(0..1, &name);
         return name;
     }
-    let words: Vec<&str> = text.split(' ').collect();
+    let source: Vec<&str> = text.split(' ').collect();
+    // Ordinary words in capitals become words, one for one, so the spans below are unchanged.
+    let lowered = rules.has("uppercase").then(|| uppercase::lowercase(&source, lang)).flatten();
+    let words: Vec<&str> = match &lowered {
+        Some(lowered) => lowered.iter().map(|w| w.as_ref()).collect(),
+        None => source,
+    };
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
@@ -583,7 +592,7 @@ mod tests {
         assert_eq!("all".parse::<Rules>().unwrap(), Rules::ALL);
         assert_eq!("default".parse::<Rules>().unwrap(), Rules::DEFAULT);
         let default = "numbers,currency,dashed-digits,codes,emails,urls,abbreviations,elongations,\
-                       local-dates,letters"
+                       local-dates,uppercase,letters"
             .parse::<Rules>()
             .unwrap();
         assert_eq!(default, Rules::DEFAULT);
