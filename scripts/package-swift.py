@@ -80,6 +80,12 @@ def release_manifest(version, digest, sources=None):
         '        )',
         text,
     )
+    # Released archives pinned before the group callback was added.
+    if digest in {
+        "9a6ef5f2f6d14ecd8d0594aeae54b5bd17bde023c8e7e404425ecff20262c8f4",
+        "e3c6b641e1d07259859fcbb1596f09bc8a378a37ebb318a7feb6214c77346712",
+    }:
+        text = text.replace(', .define("PTTS_GROUP_END")', '')
     # The pinned v0.8.5 archive predates ptts_speak_with_words. A newly built
     # archive, even with the same workspace version, includes the symbol.
     if digest == "9a6ef5f2f6d14ecd8d0594aeae54b5bd17bde023c8e7e404425ecff20262c8f4":

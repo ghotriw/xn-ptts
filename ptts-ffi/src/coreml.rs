@@ -7,6 +7,7 @@ use crate::{PTTS_UNIT_ANE, PTTS_UNIT_CPU, PttsResult};
 use ptts::alignment::TimestampPlan;
 use ptts::plan::{Chunk, FadeIn};
 use ptts::preprocess::Normalize;
+use ptts::{ContinuousConditionerConfig, DurationDelta};
 use ptts_coreml::Weights;
 use ptts_coreml::phonon::driver::{Config, Phonon, Voice};
 use ptts_coreml::run::Compute;
@@ -25,6 +26,26 @@ pub struct Engine {
     /// Seconds added to every word timestamp, from `bundle.json`'s `alignment`, which
     /// `export_coreml --alignment` writes; `None` for a bundle exported without it.
     alignment_shift: Option<f64>,
+    /// Recomputes the frames' conditions for another `duration_delta`; `None` for a bundle
+    /// without the data, such as one for a checkpoint that does not take it.
+    duration_delta: Option<DurationDelta>,
+}
+
+/// What `export_coreml` writes for [`Engine::set_duration_delta`], if it did.
+fn load_duration_delta(
+    dir: &Path,
+    meta: &serde_json::Value,
+) -> Result<Option<DurationDelta>, String> {
+    if meta["duration_delta"].is_null() {
+        return Ok(None);
+    }
+    let cfg: ContinuousConditionerConfig =
+        serde_json::from_value(meta["duration_delta"].clone())
+            .map_err(|e| format!("bundle.json's duration_delta: {e}"))?;
+    let host = Weights::open(&dir.join("host.safetensors"))?;
+    let base = host.data("flow_lm.duration_delta.base")?.to_vec();
+    let weight = host.data("flow_lm.duration_delta.weight").ok().map(<[f32]>::to_vec);
+    DurationDelta::new(cfg, weight, base).map(Some)
 }
 
 /// The bundle's voices, its default first: the one `bundle.json` names, else the first by name.
@@ -101,7 +122,9 @@ impl Engine {
             ptts::tok::Tok::open(&dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         let normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;
         let alignment_shift = meta["alignment"]["shift_s"].as_f64();
+        let duration_delta = load_duration_delta(dir, &meta)?;
         Ok(Self {
+            duration_delta,
             alignment_shift,
             phonon: Phonon::load(dir, cfg, voice)?,
             tokenizer,
@@ -137,6 +160,20 @@ impl Engine {
     pub fn set_language(&mut self, lang: &str) -> Result<(), String> {
         self.normalize = lang.parse::<Normalize>().map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Change the speaking rate from the next utterance on: negative is faster.
+    pub fn set_duration_delta(&mut self, value: f32) -> Result<(), String> {
+        if self.phonon.voice_has_conditions() {
+            return Err("this voice carries its own conditions, so its duration_delta is fixed \
+                        by the export"
+                .into());
+        }
+        let duration = self.duration_delta.as_ref().ok_or(
+            "this bundle cannot change duration_delta: export the bundle with a newer \
+             export_coreml, from a checkpoint that takes it",
+        )?;
+        self.phonon.set_conditions(duration.conditions(value)?)
     }
 
     /// Sample at `temperature`, already checked, from the next utterance on.
@@ -200,7 +237,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, None)
+        self.speak_impl(text, sink, None, None)
     }
 
     /// Speak and emit original-text word spans with their audio times. The bundle must have
@@ -211,12 +248,22 @@ impl Engine {
         sink: &mut dyn FnMut(&[f32]) -> bool,
         word_sink: &mut dyn FnMut(&str, f64, f64),
     ) -> Result<PttsResult, String> {
+        self.speak_with_groups(text, sink, word_sink, &mut |_, _| true)
+    }
+
+    pub fn speak_with_groups(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        word_sink: &mut crate::WordSink<'_>,
+        group_sink: &mut dyn FnMut(usize, usize) -> bool,
+    ) -> Result<PttsResult, String> {
         if !self.phonon.has_alignment_output() || self.alignment_shift.is_none() {
             return Err(
                 "this bundle has no alignment head and shift; export it with --alignment".into()
             );
         }
-        self.speak_impl(text, sink, Some(word_sink))
+        self.speak_impl(text, sink, Some(word_sink), Some(group_sink))
     }
 
     fn speak_impl(
@@ -224,6 +271,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
         mut word_sink: Option<&mut crate::WordSink<'_>>,
+        mut group_sink: Option<&mut dyn FnMut(usize, usize) -> bool>,
     ) -> Result<PttsResult, String> {
         let start = std::time::Instant::now();
         let (chunks, mut plan) = self.plan(text, word_sink.is_some())?;
@@ -232,7 +280,12 @@ impl Engine {
         let mut pcm_buf = Vec::new();
         // What has been heard so far, for moving word boundaries out of pauses.
         let mut envelope = ptts::alignment::SpeechEnvelope::new(SAMPLE_RATE as u32);
-        for chunk in chunks {
+        // Keep boundaries even if alignment fails mid-stream. Without a source
+        // map only the end of the entire input is safe to report.
+        let ends = plan.as_ref().map(TimestampPlan::group_ends);
+        let count = chunks.len();
+        let mut start_byte = 0;
+        for (i, chunk) in chunks.into_iter().enumerate() {
             let (tokens, budget) = (&chunk.tokens, chunk.frame_budget);
             let mut rows: Vec<Vec<f32>> = Vec::new();
             let sample_offset = samples;
@@ -287,6 +340,15 @@ impl Engine {
             if t.stopped {
                 break;
             }
+            if let Some(callback) = group_sink.as_deref_mut()
+                && let Some(end) =
+                    ends.as_ref().map_or_else(|| (i + 1 == count).then_some(text.len()), |v| v[i])
+            {
+                if !callback(start_byte, end) {
+                    break;
+                }
+                start_byte = end;
+            }
         }
         Ok(PttsResult {
             frames: frames as u32,
@@ -294,5 +356,104 @@ impl Engine {
             ttfa_ms: ttfa.unwrap_or_default().as_secs_f64() * 1e3,
             total_ms: start.elapsed().as_secs_f64() * 1e3,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_BUNDLE with alignment"]
+    fn group_stop_and_resume() {
+        let dir = std::env::var_os("PTTS_TEST_BUNDLE").unwrap();
+        let mut engine = Engine::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
+        let sentence = "We walked along the river for a long while, talking about nothing much. ";
+        let text = sentence.repeat(5);
+        let mut offset = 0;
+        let mut groups = 0;
+        while offset < text.len() {
+            let input = &text[offset..];
+            let mut end = None;
+            let samples = std::cell::Cell::new(0);
+            let words = std::cell::Cell::new(0);
+            let result = engine
+                .speak_with_groups(
+                    input,
+                    &mut |pcm| {
+                        samples.set(samples.get() + pcm.len());
+                        true
+                    },
+                    &mut |_, _, _| words.set(words.get() + 1),
+                    &mut |a, b| {
+                        assert_eq!(a, 0);
+                        assert!(b > a && input.is_char_boundary(b));
+                        assert!(words.get() > 0);
+                        assert!(end.replace((b, samples.get(), words.get())).is_none());
+                        false
+                    },
+                )
+                .unwrap();
+            let (b, heard, timed) = end.unwrap();
+            assert_eq!(heard, result.samples);
+            assert_eq!(heard, samples.get());
+            assert_eq!(timed, words.get());
+            assert_eq!(b % sentence.len(), 0);
+            offset += b;
+            groups += 1;
+        }
+        assert!(groups > 1);
+        engine
+            .speak_with_groups(&text, &mut |_| false, &mut |_, _, _| panic!(), &mut |_, _| panic!())
+            .unwrap();
+    }
+
+    /// Samples in a sentence at `delta`, with the same seed each time.
+    fn samples(engine: &mut Engine, delta: f32) -> usize {
+        engine.set_duration_delta(delta).unwrap();
+        engine.set_seed(42);
+        let text = "We walked along the river for a long while, talking about nothing much.";
+        engine.speak(text, &mut |_| true).unwrap().samples
+    }
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_BUNDLE, a bundle with duration_delta"]
+    fn bundle_speaking_rate_follows_duration_delta() {
+        let dir = std::env::var_os("PTTS_TEST_BUNDLE").unwrap();
+        let mut engine = Engine::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
+        let as_exported = {
+            engine.set_seed(42);
+            let text = "We walked along the river for a long while, talking about nothing much.";
+            engine.speak(text, &mut |_| true).unwrap().samples
+        };
+        let (fast, plain, slow) =
+            (samples(&mut engine, -0.3), samples(&mut engine, 0.0), samples(&mut engine, 0.3));
+        println!("samples at -0.3, 0, +0.3: {fast} {plain} {slow}");
+        assert_eq!(plain, as_exported, "0 is what the bundle was exported with");
+        assert!(fast < plain * 93 / 100 && slow > plain * 105 / 100, "{fast} {plain} {slow}");
+        assert!(engine.set_duration_delta(f32::NAN).is_err());
+        // Word timestamps keep to the audio at another pace.
+        for delta in [-0.3, 0.3] {
+            engine.set_duration_delta(delta).unwrap();
+            engine.set_seed(42);
+            let mut words = Vec::new();
+            let result = engine
+                .speak_with_words("We walked along the river.", &mut |_| true, &mut |w, a, b| {
+                    words.push((w.to_owned(), a, b))
+                })
+                .unwrap();
+            let duration = result.samples as f64 / SAMPLE_RATE as f64;
+            assert_eq!(words.len(), 5, "{delta}: {words:?}");
+            assert!(words.iter().all(|w| w.1 <= w.2 && w.2 <= duration), "{delta}: {words:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires PTTS_TEST_OLD_BUNDLE, a bundle exported without duration_delta data"]
+    fn old_bundle_says_to_export_again() {
+        let dir = std::env::var_os("PTTS_TEST_OLD_BUNDLE").unwrap();
+        let mut engine = Engine::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
+        let error = engine.set_duration_delta(0.1).unwrap_err();
+        assert!(error.contains("newer export_coreml"), "{error}");
     }
 }

@@ -1112,6 +1112,24 @@ impl Phonon {
         self.cfg.temperature = temperature;
     }
 
+    /// Add `conditions`, `D` wide, to every frame's input from the next utterance on, in place
+    /// of the bundle's. A voice with conditions of its own still wins. The voice prompt is not
+    /// conditioned on them, so nothing is run again here.
+    pub fn set_conditions(&mut self, conditions: Vec<f32>) -> Result<(), String> {
+        let d = self.cfg.dims.d;
+        if conditions.len() != d {
+            return Err(format!("the conditions are {} wide, the model is {d}", conditions.len()));
+        }
+        self.conditions = conditions;
+        Ok(())
+    }
+
+    /// Whether the voice speaks with conditions of its own, which [`Self::set_conditions`]
+    /// does not change.
+    pub fn voice_has_conditions(&self) -> bool {
+        self.voice.conditions.is_some()
+    }
+
     /// Seed the sampling from the next utterance on.
     pub fn set_seed(&mut self, seed: u64) {
         self.cfg.seed = seed;
