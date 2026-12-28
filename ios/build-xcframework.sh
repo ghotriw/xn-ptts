@@ -11,6 +11,10 @@ TARGETS=(
   aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin aarch64-apple-ios-macabi
   aarch64-apple-visionos aarch64-apple-visionos-sim
 )
+# PHONON_APPLE_TARGETS, space-separated, builds a subset instead (a fork that ships no visionOS).
+if [ -n "${PHONON_APPLE_TARGETS:-}" ]; then
+  read -ra TARGETS <<< "$PHONON_APPLE_TARGETS"
+fi
 TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 PROFILE=release
 
