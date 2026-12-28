@@ -44,6 +44,13 @@ bool ptts_speak(PttsHandle *h, const char *text, PttsFrameFn cb, void *user, Ptt
 /// Chunks ending before EOS do not produce timestamps.
 bool ptts_speak_with_words(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
                            PttsWordTimestampFn word_cb, void *user, PttsResult *out);
+/// Core ML only. After all audio and available words, report [start, end) byte offsets
+/// in valid UTF-8 input. Chunks sharing a source word finish together. If source
+/// mapping fails only the full range is reported. Return false for successful early stop.
+typedef bool (*PttsGroupEndFn)(size_t start, size_t end, void *user);
+bool ptts_speak_with_groups(PttsHandle *h, const char *text, PttsFrameFn audio_cb,
+                            PttsWordTimestampFn word_cb, PttsGroupEndFn group_cb,
+                            void *user, PttsResult *out);
 /// NUL-separated voice names, ending in a second NUL. Borrowed.
 const char *ptts_voices(const PttsHandle *h);
 bool ptts_set_voice(PttsHandle *h, const char *name);
@@ -58,6 +65,11 @@ const char *ptts_languages(const PttsHandle *h);
 /// Sample at `temperature` from the next ptts_speak on: higher varies more, 0 removes the
 /// randomness. The default is the model's. False for a negative, infinite or NaN temperature.
 bool ptts_set_temperature(PttsHandle *h, float temperature);
+/// Change the speaking rate from the next ptts_speak on: negative is faster, 0 the model's own
+/// pace, and -0.4 to 0.4 the useful range. Needs a Core ML bundle exported from a checkpoint that
+/// takes duration_delta. False for a value that is not finite, a bundle without that, a voice with
+/// conditions of its own, or the CPU engine.
+bool ptts_set_duration_delta(PttsHandle *h, float value);
 /// Seed the sampling from every ptts_speak on until it is set again: on the same device and model,
 /// the same seed gives the same audio, another seed another take of the same text.
 void ptts_set_seed(PttsHandle *h, uint64_t seed);

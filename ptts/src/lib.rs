@@ -82,6 +82,8 @@ pub mod audio;
 pub mod checkpoint;
 pub mod comp;
 mod conditioners;
+#[doc(hidden)]
+pub use conditioners::{ContinuousConditionerConfig, DurationDelta};
 // Public for the graphon crate, which reuses the SEANet encoder; not a stable API.
 #[doc(hidden)]
 pub mod conv;
