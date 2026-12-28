@@ -200,6 +200,8 @@ fn layer(
     ctx: usize,
     t: usize,
     gelu: Gelu,
+    capture_head: Option<usize>,
+    alignment: &mut Option<Var>,
 ) -> Result<Var, String> {
     let p = format!("flow_lm.transformer.layers.{i}");
     let (ai, ti, hi_, ctxi) = (dm.attn as i32, t as i32, dm.heads as i32, ctx as i32);
@@ -261,6 +263,17 @@ fn layer(
         let att = b.concat(&[&att_past, &att_cur], 3, &[1, dm.heads, 1, aw]);
         let att = b.add(&att, mask, &[1, dm.heads, 1, aw]);
         let probs = b.softmax(&att, -1);
+        if let Some(h) = capture_head {
+            let h = h as i32;
+            *alignment = Some(b.slice_masked(
+                &probs,
+                &[0, h, 0, 0],
+                &[1, h + 1, 1, ctxi],
+                &[true, false, true, false],
+                &[true, false, true, false],
+                &[1, 1, 1, ctx],
+            ));
+        }
         let p_past = b.slice_masked(
             &probs,
             &[0, 0, 0, 0],
@@ -446,10 +459,27 @@ pub fn build(
     gelu: Gelu,
     flow: FlowType,
 ) -> Result<Built, String> {
+    build_with_alignment(wt, dm, ctx, prefill_len, time_norm, gelu, flow, None)
+}
+
+/// As [`build`], optionally adding one head's attention row to the decode-step outputs as
+/// `alignment_probs`. `alignment` is the layer and head, both from zero.
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_alignment(
+    wt: &Weights,
+    dm: &Dims,
+    ctx: usize,
+    prefill_len: usize,
+    time_norm: TimeNorm,
+    gelu: Gelu,
+    flow: FlowType,
+    alignment: Option<(usize, usize)>,
+) -> Result<Built, String> {
+    check_alignment(dm, alignment)?;
     let mut blob = BlobWriter::new();
     let mut funcs = Vec::new();
     let (desc, func, next_blob) =
-        build_fn(STEP, blob, wt, dm, ctx, 1, time_norm, gelu, flow, true)?;
+        build_fn(STEP, blob, wt, dm, ctx, 1, time_norm, gelu, flow, true, alignment)?;
     funcs.push((desc, func));
     blob = next_blob;
 
@@ -457,18 +487,28 @@ pub fn build(
         if bt < prefill_len {
             let name = prefill_bucket_name(bt);
             let (desc, func, next_blob) =
-                build_fn(&name, blob, wt, dm, ctx, bt, time_norm, gelu, flow, false)?;
+                build_fn(&name, blob, wt, dm, ctx, bt, time_norm, gelu, flow, false, None)?;
             funcs.push((desc, func));
             blob = next_blob;
         }
     }
 
     let (desc, func, next_blob) =
-        build_fn(PREFILL, blob, wt, dm, ctx, prefill_len, time_norm, gelu, flow, false)?;
+        build_fn(PREFILL, blob, wt, dm, ctx, prefill_len, time_norm, gelu, flow, false, None)?;
     funcs.push((desc, func));
     blob = next_blob;
 
     program_with_blob(funcs, blob)
+}
+
+fn check_alignment(dm: &Dims, alignment: Option<(usize, usize)>) -> Result<(), String> {
+    match alignment {
+        Some((layer, head)) if layer >= dm.layers || head >= dm.heads => Err(format!(
+            "alignment head L{layer}H{head} is outside the flow LM's {} layers of {} heads",
+            dm.layers, dm.heads
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The step graph alone, as a single-function package, for a checkpoint with no text to
@@ -481,7 +521,21 @@ pub fn build_step(
     gelu: Gelu,
     flow: FlowType,
 ) -> Result<Built, String> {
-    let b = build_graph(BlobWriter::new(), wt, dm, ctx, 1, time_norm, gelu, flow, true)?;
+    build_step_with_alignment(wt, dm, ctx, time_norm, gelu, flow, None)
+}
+
+/// The decode graph, optionally with one head's attention row, as [`build_with_alignment`].
+pub fn build_step_with_alignment(
+    wt: &Weights,
+    dm: &Dims,
+    ctx: usize,
+    time_norm: TimeNorm,
+    gelu: Gelu,
+    flow: FlowType,
+    alignment: Option<(usize, usize)>,
+) -> Result<Built, String> {
+    check_alignment(dm, alignment)?;
+    let b = build_graph(BlobWriter::new(), wt, dm, ctx, 1, time_norm, gelu, flow, true, alignment)?;
     let (b, outs) = b;
     let out_refs: Vec<&Var> = outs.iter().collect();
     Ok(b.finish_with_weights(&out_refs))
@@ -499,6 +553,7 @@ fn build_fn(
     gelu: Gelu,
     flow: FlowType,
     include_heads: bool,
+    alignment: Option<(usize, usize)>,
 ) -> Result<
     (
         crate::proto::core_ml::specification::FunctionDescription,
@@ -507,7 +562,8 @@ fn build_fn(
     ),
     String,
 > {
-    let (b, outs) = build_graph(blob, wt, dm, ctx, t, time_norm, gelu, flow, include_heads)?;
+    let (b, outs) =
+        build_graph(blob, wt, dm, ctx, t, time_norm, gelu, flow, include_heads, alignment)?;
     let out_refs: Vec<&Var> = outs.iter().collect();
     Ok(b.finish_function(name, &out_refs))
 }
@@ -528,6 +584,7 @@ fn build_graph(
     gelu: Gelu,
     flow: FlowType,
     include_heads: bool,
+    alignment_head: Option<(usize, usize)>,
 ) -> Result<(Builder, Vec<Var>), String> {
     let mut b = Builder::with_blob(blob).with_float(FP);
     let emb = b.input("emb", FP, &[1, t, dm.d]);
@@ -540,10 +597,27 @@ fn build_graph(
 
     let mut x = emb;
     let mut rows: Vec<Var> = Vec::new();
+    let mut alignment = None;
     let sc = b.scalar_f32((dm.hd() as f32).powf(-0.5));
     for i in 0..dm.layers {
         let (rope, kv) = ((&cos, &sin, &mask, &sc), (&k_all, &v_all));
-        x = layer(dm, &mut b, wt, i, &x, rope, kv, &mut rows, ctx, t, gelu)?;
+        x = layer(
+            dm,
+            &mut b,
+            wt,
+            i,
+            &x,
+            rope,
+            kv,
+            &mut rows,
+            ctx,
+            t,
+            gelu,
+            alignment_head
+                .filter(|&(layer, _)| include_heads && layer == i && t == 1)
+                .map(|(_, head)| head),
+            &mut alignment,
+        )?;
     }
 
     // Only this call's rows, for every layer: [L, H, t, HD], 18 KB at t = 1.
@@ -584,7 +658,11 @@ fn build_graph(
     };
     let next = b.alias(&next, "next_latent");
     let eos = b.alias(&eos, "eos");
-    Ok((b, vec![next, eos, k_new, v_new]))
+    let mut outputs = vec![next, eos, k_new, v_new];
+    if let Some(probs) = alignment {
+        outputs.push(b.alias(&probs, "alignment_probs"));
+    }
+    Ok((b, outputs))
 }
 
 #[cfg(test)]

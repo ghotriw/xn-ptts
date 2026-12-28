@@ -47,6 +47,8 @@ pub struct Checkpoint {
     /// External voices, sorted by name. Baked voices come from the config and weights.
     pub voices: Vec<(String, PathBuf)>,
     pub quant: Quant,
+    /// The Hub repo (`owner/name`) it came from, `None` for a local one.
+    pub repo: Option<String>,
 }
 
 impl Checkpoint {
@@ -114,12 +116,22 @@ impl Checkpoint {
         let tokenizer = tokenizer.is_file().then_some(tokenizer);
         let mut voices = crate::loader::checkpoint_voices(&dir);
         voices.sort();
-        Ok(Self { config, weights, tokenizer, voices, quant: options.quant })
+        Ok(Self { config, weights, tokenizer, voices, quant: options.quant, repo: None })
+    }
+
+    /// The attention head word timestamps read, and its shift: the config's `alignment`, or
+    /// for a published checkpoint whose config has none yet,
+    /// [`crate::alignment::AlignmentConfig::published`]. Every frontend takes it from here.
+    pub fn alignment(&self) -> Option<crate::alignment::AlignmentConfig> {
+        self.config
+            .alignment
+            .or_else(|| self.repo.as_deref().and_then(crate::alignment::AlignmentConfig::published))
     }
 
     pub fn builder(&self, normalize: impl Into<Normalize>) -> SynthBuilder {
-        let mut builder =
-            SynthBuilder::new(self.config.clone(), &self.weights, normalize).quant(self.quant);
+        let mut config = self.config.clone();
+        config.alignment = self.alignment();
+        let mut builder = SynthBuilder::new(config, &self.weights, normalize).quant(self.quant);
         if let Some(path) = &self.tokenizer {
             builder = builder.tokenizer_file(path);
         }

@@ -99,6 +99,7 @@ models for the device, about 10 s on an iPhone 16 Pro; later loads take about 0.
 | | |
 |---|---|
 | `tts.speak(text) { samples in ... }` | Calls the closure with each 80 ms chunk as it is generated, then returns `SpeechStats`. |
+| `tts.speakWithWordTimestamps(text, onAudio:onWord:)` | Also reports each original-text word and its start/end in seconds. Requires a rebuilt local PhononCore and a Core ML bundle exported with `--alignment`. The pinned v0.8.5 package omits this method. |
 | `tts.stream(text)` | The same audio as an `AsyncThrowingStream<[Float], Error>`. |
 | `tts.synthesize(text)` | All the samples at once. |
 | `tts.voices`, `tts.setVoice(_:)` | The voices in the model folder, and switching between them (about 0.6 s). |

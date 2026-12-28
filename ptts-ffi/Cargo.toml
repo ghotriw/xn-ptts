@@ -18,6 +18,8 @@ ptts = { workspace = true, features = ["hf"] }
 # `audio`: speech to text takes audio at another rate than the model's.
 graphon = { path = "../graphon", features = ["audio"] }
 serde_json = { workspace = true }
+# Warnings for what is dropped rather than failed, such as word timestamps; silent without a subscriber.
+tracing = { workspace = true }
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 ptts-coreml = { path = "../ptts-coreml" }

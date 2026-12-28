@@ -152,7 +152,14 @@ pub(crate) fn resolve(source: &HubSource, options: ResolveOptions<'_>) -> Result
         }
     }
     voices.sort();
-    Ok(Checkpoint { config, weights, tokenizer: Some(tokenizer), voices, quant: options.quant })
+    Ok(Checkpoint {
+        config,
+        weights,
+        tokenizer: Some(tokenizer),
+        voices,
+        quant: options.quant,
+        repo: Some(source.repo.clone()),
+    })
 }
 
 /// The client's settings, read here rather than left to `hf_hub`: it looks for the cache and

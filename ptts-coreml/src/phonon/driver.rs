@@ -14,6 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// Receives each frame's index, the text's KV slots in its attention row, and the row.
+pub type AlignmentSink<'a> = dyn FnMut(usize, std::ops::Range<usize>, &[f32]) + 'a;
+
 /// fp16 bit pattern for `-1e4` (attention mask for masked-out positions).
 const MASK_NEG_F16: u16 = 0xF0E2; // half::f16::from_f32(-1e4).to_bits()
 const MASK_ZERO_F16: u16 = 0x0000;
@@ -55,6 +58,8 @@ pub struct Timings {
     pub samples: usize,
     /// Whether `on_frame` asked to stop.
     pub stopped: bool,
+    /// Whether the model signalled EOS before the frame budget ran out.
+    pub saw_eos: bool,
 }
 
 /// The flow LM's KV cache: stacked `[L, H, ctx, HD]` K and V in IOSurface buffers, in ring
@@ -162,6 +167,7 @@ pub(super) struct Flow {
     noise: Option<Array>,
     next_latent: Option<Array>,
     eos: Option<Array>,
+    alignment_probs: Option<Array>,
     k_new: Array,
     v_new: Array,
     rope_table: RopeTable,
@@ -191,6 +197,10 @@ impl Flow {
             .transpose()?;
         let eos =
             model.has_output("eos").then(|| model.alloc_output("eos", &[1, 1])).transpose()?;
+        let alignment_probs = model
+            .has_output("alignment_probs")
+            .then(|| model.alloc_output("alignment_probs", &[1, 1, 1, ctx]))
+            .transpose()?;
         let k_new = model.alloc_output("k_new", &[dm.layers, dm.heads, t, dm.hd()])?;
         let v_new = model.alloc_output("v_new", &[dm.layers, dm.heads, t, dm.hd()])?;
 
@@ -205,6 +215,9 @@ impl Flow {
         }
         if let Some(e) = eos.as_ref() {
             outs.push(("eos", e));
+        }
+        if let Some(a) = alignment_probs.as_ref() {
+            outs.push(("alignment_probs", a));
         }
 
         let session = model.bind(&ins, &[("k_all_in", &ring.k), ("v_all_in", &ring.v)], &outs)?;
@@ -222,11 +235,24 @@ impl Flow {
             noise,
             next_latent,
             eos,
+            alignment_probs,
             k_new,
             v_new,
             rope_table,
             synced_epoch: AtomicU64::new(0),
         })
+    }
+
+    /// Read the optional alignment-head attention row for the last decode step. Entries are
+    /// in the model's KV-slot order; callers map text positions through their ring metadata.
+    pub(super) fn read_alignment_probs_into(&self, out: &mut Vec<f32>) -> bool {
+        match self.alignment_probs.as_ref() {
+            Some(probs) => {
+                probs.read_f32_into(out);
+                true
+            }
+            None => false,
+        }
     }
 
     fn write_mask(&self, valid: &[bool], epoch: u64) {
@@ -1111,6 +1137,11 @@ impl Phonon {
         self.condition()
     }
 
+    /// Whether the loaded decode graph exposes the text attention output.
+    pub fn has_alignment_output(&self) -> bool {
+        self.decode.alignment_probs.is_some()
+    }
+
     /// Longest prompt the prefill graph takes, in tokens.
     pub fn max_tokens(&self) -> usize {
         self.cfg.prefill_len
@@ -1150,6 +1181,19 @@ impl Phonon {
         max_frames: usize,
         on_frame: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<Timings, String> {
+        self.generate_with_alignment(tokens, frames_after_eos, max_frames, None, on_frame)
+    }
+
+    /// Generate audio and optionally receive the alignment head's text-attention row for each frame.
+    /// The callback's range identifies the text's KV slots in the returned row.
+    pub fn generate_with_alignment(
+        &mut self,
+        tokens: &[u32],
+        frames_after_eos: usize,
+        max_frames: usize,
+        mut on_alignment: Option<&mut AlignmentSink<'_>>,
+        on_frame: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> Result<Timings, String> {
         let prefill = self.prefills.iter().find(|p| p.t >= tokens.len()).ok_or_else(|| {
             format!(
                 "{} tokens exceed the prefill graph's {} rows",
@@ -1176,6 +1220,7 @@ impl Phonon {
         let rows_valid: Vec<bool> = (0..plen).map(|r| r < tokens.len()).collect();
         self.noise_buf.fill(0.0);
         let mut next = Vec::with_capacity(self.cfg.dims.ldim);
+        let mut alignment = Vec::new();
         prefill.step_into(
             &mut self.ring,
             self.voice.len,
@@ -1244,6 +1289,12 @@ impl Phonon {
                     return Err(err);
                 }
             };
+            if let Some(callback) = on_alignment.as_deref_mut()
+                && self.decode.read_alignment_probs_into(&mut alignment)
+            {
+                let start = self.voice.len;
+                callback(i, start..start + tokens.len(), &alignment);
+            }
             self.mimi_worker.send(MimiCmd::Decode(i, next.clone()))?;
             in_flight += 1;
 
@@ -1311,6 +1362,7 @@ impl Phonon {
             total: t_start.elapsed(),
             samples,
             stopped: stopped.get(),
+            saw_eos: countdown.is_some(),
         })
     }
 }
