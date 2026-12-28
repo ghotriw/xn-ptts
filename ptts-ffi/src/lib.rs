@@ -189,7 +189,7 @@ pub unsafe extern "C" fn ptts_speak_with_words(
     unsafe { ptts_speak_with_groups(h, text, audio_cb, word_cb, None, user, out) }
 }
 
-/// As ptts_speak_with_words, with optional Core ML group completion.
+/// As ptts_speak_with_words, with the ends of groups of sentences, where speech can stop and go on.
 ///
 /// # Safety
 /// Same requirements as [`ptts_speak_with_words`]. The group callback must also
@@ -213,15 +213,9 @@ pub unsafe extern "C" fn ptts_speak_with_groups(
             word_cb(word.as_ptr(), start, end, user);
         };
         if let Some(cb) = group_cb {
-            #[cfg(target_vendor = "apple")]
             return h
                 .engine
                 .speak_with_groups(&text, &mut audio, &mut words, &mut |a, b| cb(a, b, user));
-            #[cfg(not(target_vendor = "apple"))]
-            {
-                let _ = cb;
-                return Err("group callbacks require Core ML".into());
-            }
         }
         h.engine.speak_with_words(&text, &mut audio, &mut words)
     });
@@ -346,7 +340,7 @@ fn check_temperature(temperature: f32) -> Result<(), String> {
 
 /// Change the speaking rate from the next `ptts_speak` on, on a checkpoint that takes
 /// `duration_delta`: negative is faster, 0 the model's own pace. -0.4 to 0.4 is the useful range.
-/// Returns false for a value that is not finite, a bundle without the data, or the CPU engine;
+/// Returns false for a value that is not finite or a model without the data;
 /// see `ptts_last_error`.
 ///
 /// # Safety
