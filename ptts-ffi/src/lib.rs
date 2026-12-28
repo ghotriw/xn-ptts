@@ -19,6 +19,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 /// Receives each aligned word with its start and end in seconds.
+pub(crate) type PreviewSink<'a> = dyn FnMut(usize, usize, f64, f64) + 'a;
 pub(crate) type WordSink<'a> = dyn FnMut(&str, f64, f64) + 'a;
 
 #[cfg(target_vendor = "apple")]
@@ -204,6 +205,24 @@ pub unsafe extern "C" fn ptts_speak_with_groups(
     user: *mut c_void,
     out: *mut PttsResult,
 ) -> bool {
+    unsafe { ptts_speak_progressive(h, text, audio_cb, word_cb, group_cb, None, user, out) }
+}
+
+/// As `ptts_speak_with_groups`, with optional provisional UTF-8 spans.
+///
+/// # Safety
+/// Same requirements as `ptts_speak_with_groups` for all callbacks.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ptts_speak_progressive(
+    h: *mut PttsHandle,
+    text: *const c_char,
+    audio_cb: PttsFrameFn,
+    word_cb: PttsWordTimestampFn,
+    group_cb: Option<extern "C" fn(usize, usize, *mut c_void) -> bool>,
+    preview_cb: Option<extern "C" fn(usize, usize, f64, f64, *mut c_void)>,
+    user: *mut c_void,
+    out: *mut PttsResult,
+) -> bool {
     let h = unsafe { &mut *h };
     let text = unsafe { CStr::from_ptr(text) }.to_string_lossy().to_string();
     let r = guarded(|| {
@@ -212,6 +231,15 @@ pub unsafe extern "C" fn ptts_speak_with_groups(
             let word = c_string(word);
             word_cb(word.as_ptr(), start, end, user);
         };
+        if let Some(early) = preview_cb {
+            return h.engine.speak_progressive(
+                &text,
+                &mut audio,
+                &mut words,
+                &mut |a, b| group_cb.is_none_or(|cb| cb(a, b, user)),
+                Some(&mut |a, b, x, y| early(a, b, x, y, user)),
+            );
+        }
         if let Some(cb) = group_cb {
             return h
                 .engine
@@ -419,3 +447,6 @@ mod tests {
         assert!(check_temperature(f32::INFINITY).is_err());
     }
 }
+
+#[cfg(test)]
+mod progressive_tests;

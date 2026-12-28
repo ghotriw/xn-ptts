@@ -147,7 +147,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, None, None)
+        self.speak_impl(text, sink, None, None, None)
     }
 
     pub fn speak_with_words(
@@ -156,7 +156,7 @@ impl Engine {
         sink: &mut dyn FnMut(&[f32]) -> bool,
         word_sink: &mut dyn FnMut(&str, f64, f64),
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, Some(word_sink), None)
+        self.speak_impl(text, sink, Some(word_sink), None, None)
     }
 
     /// As the Core ML engine's: `group_sink` gets the bytes of `text` a group of sentences took,
@@ -168,7 +168,18 @@ impl Engine {
         word_sink: &mut dyn FnMut(&str, f64, f64),
         group_sink: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, Some(word_sink), Some(group_sink))
+        self.speak_progressive(text, sink, word_sink, group_sink, None)
+    }
+
+    pub fn speak_progressive(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        word_sink: &mut dyn FnMut(&str, f64, f64),
+        group_sink: &mut dyn FnMut(usize, usize) -> bool,
+        preview: Option<&mut crate::PreviewSink<'_>>,
+    ) -> Result<PttsResult, String> {
+        self.speak_impl(text, sink, Some(word_sink), Some(group_sink), preview)
     }
 
     fn speak_impl(
@@ -177,6 +188,7 @@ impl Engine {
         sink: &mut dyn FnMut(&[f32]) -> bool,
         mut word_sink: Option<&mut crate::WordSink<'_>>,
         mut group_sink: Option<&mut dyn FnMut(usize, usize) -> bool>,
+        mut preview: Option<&mut crate::PreviewSink<'_>>,
     ) -> Result<PttsResult, String> {
         // Said here: the library's message names Rust options, which a C caller does not have.
         if word_sink.is_some() && !self.has_alignment {
@@ -188,6 +200,7 @@ impl Engine {
         let start = std::time::Instant::now();
         let opts = SpeechOptions {
             word_timestamps: word_sink.is_some(),
+            provisional_words: preview.is_some(),
             normalize: Some(self.normalize),
             voice: self.voice.clone(),
             temperature: self.temperature,
@@ -199,11 +212,14 @@ impl Engine {
         // The stream publishes a chunk's words when its audio is decoded, which can be several
         // frames before a slow listener has it, so each waits here for its last sample.
         let rate = self.synth.sample_rate() as f64;
+        let mut early = VecDeque::new();
+        let mut envelope =
+            preview.as_ref().map(|_| ptts::alignment::SpeechEnvelope::new(rate as u32));
         let mut pending = Pending::default();
         let mut group_start = 0;
         // Dropping the stream on an early return stops generation.
         let mut cancelled = false;
-        while let Some(pcm) = stream.next() {
+        'audio: while let Some(pcm) = stream.next() {
             // `pcm` may begin the next group, or be its failure: the stream has told of an end
             // before it by now, and of the group's words before that. A caller that stops there
             // has all it asked for, whatever comes after.
@@ -234,10 +250,30 @@ impl Engine {
                 continue;
             }
             ttfa.get_or_insert(start.elapsed());
-            samples += pcm.len();
-            if !sink(&pcm) {
-                cancelled = true;
-                break;
+            // Mimi may decode many frames in one batch. Interleave previews with
+            // delivery at frame boundaries without changing the model's batches.
+            let block = if preview.is_some() { self.frame_size } else { pcm.len() };
+            for pcm in pcm.chunks(block) {
+                samples += pcm.len();
+                if !sink(pcm) {
+                    cancelled = true;
+                    break 'audio;
+                }
+                if let (Some(cb), Some(env)) = (preview.as_mut(), envelope.as_mut()) {
+                    env.push(pcm);
+                    early.extend(stream.take_provisional_words());
+                    while let Some((span, mut w)) =
+                        early.pop_front_if(|(_, w)| w.end <= samples as f64 / rate)
+                    {
+                        if span.start < group_start {
+                            continue;
+                        }
+                        env.snap(std::slice::from_mut(&mut w));
+                        if w.end <= samples as f64 / rate {
+                            cb(span.start, span.end, w.start, w.end);
+                        }
+                    }
+                }
             }
             // Words as their audio goes out, not all at the end, so they can be followed while
             // it plays and are not lost to a later stop.

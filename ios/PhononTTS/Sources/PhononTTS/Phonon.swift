@@ -212,12 +212,15 @@ public final class Phonon: @unchecked Sendable {
         let onAudio: ([Float]) -> Void
         let onWord: (@Sendable (SpeechWordTimestamp) -> Void)?
         let onGroupEnd: (@Sendable (Range<Int>) -> Bool)?
+        let onPreview: (@Sendable (Range<Int>, Double, Double) -> Void)?
         let stop = Atomic<Bool>(false)
         init(
             _ onAudio: @escaping ([Float]) -> Void,
             onWord: (@Sendable (SpeechWordTimestamp) -> Void)?,
+            onPreview: (@Sendable (Range<Int>, Double, Double) -> Void)?,
             onGroupEnd: (@Sendable (Range<Int>) -> Bool)?
         ) {
+            self.onPreview = onPreview
             self.onGroupEnd = onGroupEnd
             self.onAudio = onAudio
             self.onWord = onWord
@@ -262,6 +265,22 @@ public final class Phonon: @unchecked Sendable {
     ) async throws -> SpeechStats {
         try await speakImpl(text, onAudio: onAudio, onWord: onWord, onGroupEnd: onGroupEnd)
     }
+
+    #if PTTS_PROGRESSIVE
+    /// Estimates use UTF-8 byte ranges and seconds. Replace each group's estimates
+    /// with its final words at group end. Discard outstanding estimates on cancellation.
+    @discardableResult
+    public func speakProgressive(
+        _ text: String,
+        onAudio: @escaping @Sendable ([Float]) -> Void,
+        onWord: @escaping @Sendable (SpeechWordTimestamp) -> Void,
+        onPreview: @escaping @Sendable (Range<Int>, Double, Double) -> Void,
+        onGroupEnd: @escaping @Sendable (Range<Int>) -> Bool
+    ) async throws -> SpeechStats {
+        try await speakImpl(text, onAudio: onAudio, onWord: onWord,
+                            onPreview: onPreview, onGroupEnd: onGroupEnd)
+    }
+    #endif
     #endif
     #endif
 
@@ -269,9 +288,10 @@ public final class Phonon: @unchecked Sendable {
         _ text: String,
         onAudio: @escaping @Sendable ([Float]) -> Void,
         onWord: (@Sendable (SpeechWordTimestamp) -> Void)?,
+        onPreview: (@Sendable (Range<Int>, Double, Double) -> Void)? = nil,
         onGroupEnd: (@Sendable (Range<Int>) -> Bool)? = nil
     ) async throws -> SpeechStats {
-        let sink = Sink(onAudio, onWord: onWord, onGroupEnd: onGroupEnd)
+        let sink = Sink(onAudio, onWord: onWord, onPreview: onPreview, onGroupEnd: onGroupEnd)
         let box = Unmanaged.passRetained(sink)
         defer { box.release() }
         let (h, raw) = (Pointer(p: handle), Pointer(p: UnsafeMutableRawPointer(box.toOpaque())))
@@ -299,13 +319,26 @@ public final class Phonon: @unchecked Sendable {
                         }
                         #if PTTS_GROUP_END
                         if sink.onGroupEnd != nil {
+                            let group: PttsGroupEndFn = { start, end, user in
+                                guard let user else { return false }
+                                let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
+                                guard !sink.stop.load(ordering: .relaxed) else { return false }
+                                return sink.onGroupEnd?(start..<end) ?? false
+                            }
+                            #if PTTS_PROGRESSIVE
+                            if sink.onPreview != nil {
+                                return ptts_speak_progressive(
+                                    h.p, t, audioCallback, wordCallback, group, { a, b, x, y, user in
+                                        guard let user else { return }
+                                        let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
+                                        guard !sink.stop.load(ordering: .relaxed) else { return }
+                                        sink.onPreview?(a..<b, x, y)
+                                    }, raw.p, &r
+                                )
+                            }
+                            #endif
                             return ptts_speak_with_groups(
-                                h.p, t, audioCallback, wordCallback, { start, end, user in
-                                    guard let user else { return false }
-                                    let sink = Unmanaged<Sink>.fromOpaque(user).takeUnretainedValue()
-                                    guard !sink.stop.load(ordering: .relaxed) else { return false }
-                                    return sink.onGroupEnd?(start..<end) ?? false
-                                }, raw.p, &r
+                                h.p, t, audioCallback, wordCallback, group, raw.p, &r
                             )
                         }
                         #endif

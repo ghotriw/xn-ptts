@@ -237,7 +237,7 @@ impl Engine {
         text: &str,
         sink: &mut dyn FnMut(&[f32]) -> bool,
     ) -> Result<PttsResult, String> {
-        self.speak_impl(text, sink, None, None)
+        self.speak_impl(text, sink, None, None, None)
     }
 
     /// Speak and emit original-text word spans with their audio times. The bundle must have
@@ -258,12 +258,23 @@ impl Engine {
         word_sink: &mut crate::WordSink<'_>,
         group_sink: &mut dyn FnMut(usize, usize) -> bool,
     ) -> Result<PttsResult, String> {
+        self.speak_progressive(text, sink, word_sink, group_sink, None)
+    }
+
+    pub fn speak_progressive(
+        &mut self,
+        text: &str,
+        sink: &mut dyn FnMut(&[f32]) -> bool,
+        word_sink: &mut crate::WordSink<'_>,
+        group_sink: &mut dyn FnMut(usize, usize) -> bool,
+        preview: Option<&mut crate::PreviewSink<'_>>,
+    ) -> Result<PttsResult, String> {
         if !self.phonon.has_alignment_output() || self.alignment_shift.is_none() {
             return Err(
                 "this bundle has no alignment head and shift; export it with --alignment".into()
             );
         }
-        self.speak_impl(text, sink, Some(word_sink), Some(group_sink))
+        self.speak_impl(text, sink, Some(word_sink), Some(group_sink), preview)
     }
 
     fn speak_impl(
@@ -272,6 +283,7 @@ impl Engine {
         sink: &mut dyn FnMut(&[f32]) -> bool,
         mut word_sink: Option<&mut crate::WordSink<'_>>,
         mut group_sink: Option<&mut dyn FnMut(usize, usize) -> bool>,
+        mut preview: Option<&mut crate::PreviewSink<'_>>,
     ) -> Result<PttsResult, String> {
         let start = std::time::Instant::now();
         let (chunks, mut plan) = self.plan(text, word_sink.is_some())?;
@@ -287,7 +299,10 @@ impl Engine {
         let mut start_byte = 0;
         for (i, chunk) in chunks.into_iter().enumerate() {
             let (tokens, budget) = (&chunk.tokens, chunk.frame_budget);
-            let mut rows: Vec<Vec<f32>> = Vec::new();
+            let rows = std::cell::RefCell::new(Vec::new());
+            let mut consumed = 0;
+            let mut delivered = samples;
+            let mut enabled = plan.as_mut();
             let sample_offset = samples;
             // Mimi starts each chunk from a blank state; the fade hides the burst that makes.
             let mut fade = FadeIn::new(SAMPLE_RATE);
@@ -295,14 +310,14 @@ impl Engine {
                 let row: Vec<f32> = (range.start..range.end)
                     .map(|i| all_probs.get(i).copied().unwrap_or(0.0))
                     .collect();
-                rows.push(row);
+                rows.borrow_mut().push(row);
             };
             let t = self.phonon.generate_with_alignment(
                 tokens,
                 chunk.frames_after_eos,
                 budget,
                 // Not for text spoken without them: there is nothing to read the rows for.
-                if plan.is_some() { Some(&mut capture) } else { None },
+                if track_words && enabled.is_some() { Some(&mut capture) } else { None },
                 &mut |pcm: &[f32]| {
                     // Core ML has been seen to hand back a stray non-finite sample; silence it
                     // rather than send it to the speaker.
@@ -312,13 +327,36 @@ impl Engine {
                     if track_words {
                         envelope.push(&pcm_buf);
                     }
-                    sink(&pcm_buf)
+                    if !sink(&pcm_buf) {
+                        return false;
+                    }
+                    delivered += pcm_buf.len();
+                    if let (Some(cb), Some(p)) = (preview.as_mut(), enabled.as_deref_mut()) {
+                        let rows = rows.borrow();
+                        // The decoder can be several frames behind the attention tap.
+                        let decoded = ((delivered - sample_offset) as f64 * FRAME_RATE
+                            / SAMPLE_RATE as f64) as usize;
+                        let ready = decoded.min(rows.len());
+                        for row in &rows[consumed..ready] {
+                            for (span, mut w) in
+                                p.preview(row, sample_offset as f64 / SAMPLE_RATE as f64)
+                            {
+                                envelope.snap(std::slice::from_mut(&mut w));
+                                if w.end <= delivered as f64 / SAMPLE_RATE as f64 {
+                                    cb(span.start, span.end, w.start, w.end);
+                                }
+                            }
+                        }
+                        consumed = ready;
+                    }
+                    true
                 },
             )?;
             ttfa.get_or_insert(start.elapsed() - t.total + t.ttfa);
             if !t.stopped
                 && let (Some(callback), Some(p)) = (word_sink.as_deref_mut(), plan.as_mut())
             {
+                let mut rows = rows.into_inner();
                 rows.truncate(t.frames);
                 match p.finish_chunk(&rows, sample_offset as f64 / SAMPLE_RATE as f64, t.saw_eos) {
                     Ok(mut words) => {

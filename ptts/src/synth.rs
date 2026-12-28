@@ -241,6 +241,8 @@ pub struct SpeechOptions {
     /// `alignment_head` names one; text whose words cannot be found is still spoken, without
     /// timestamps, with a warning.
     pub word_timestamps: bool,
+    /// Also produce provisional intervals when word timestamps are enabled.
+    pub provisional_words: bool,
     /// The flow-LM head word timestamps read, in place of the one known for the checkpoint.
     /// Needed for a checkpoint none is known for.
     pub alignment_head: Option<AlignmentHead>,
@@ -934,7 +936,10 @@ impl<Q: BackendQ> SynthOf<Q> {
                     )
                 });
             match planned {
-                Ok((chunks, plan)) => Some((chunks, Timestamps { plan, main, probes })),
+                Ok((chunks, plan)) => Some((
+                    chunks,
+                    Timestamps { plan, main, probes, provisional: opts.provisional_words },
+                )),
                 Err(e) => {
                     tracing::warn!("speaking without word timestamps: {e}");
                     None
@@ -1112,10 +1117,17 @@ impl<Q: BackendQ> SessionOf<Q> {
         let mimi_init = self.model.init_mimi_state(1)?;
         let post = Chain::from_modules(self.sample_rate(), &self.post_process);
         let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel(PCM_QUEUE);
+        let mut preview_rx = None;
         let (capture, emitter, word_rx, probe_rx, group_rx) = match timestamps {
             Some(timestamps) => {
-                let (capture, emitter, main, probes, groups) =
+                let enabled = timestamps.provisional && timestamps.main.is_some();
+                let (mut capture, emitter, main, probes, groups) =
                     WordCapture::new(timestamps, self.sample_rate());
+                if enabled {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    capture.preview = Some(tx);
+                    preview_rx = Some(rx);
+                }
                 (Some(capture), Some(emitter), main, probes, Some(groups))
             }
             None => (None, None, None, Vec::new(), None),
@@ -1199,6 +1211,7 @@ impl<Q: BackendQ> SessionOf<Q> {
         };
 
         Ok(SpeechStream {
+            preview_rx,
             word_rx,
             probe_rx,
             group_rx,
@@ -1529,6 +1542,7 @@ fn with_step_graph<Q: BackendQ>(
 /// What a stream reads timestamps with: the plan, the heads for
 /// [`SpeechStream::take_word_timestamps`] if asked for, and any calibration probes.
 struct Timestamps {
+    provisional: bool,
     plan: TimestampPlan,
     main: Option<(Vec<AlignmentHead>, f64)>,
     probes: Vec<(Vec<AlignmentHead>, f64)>,
@@ -1607,6 +1621,7 @@ impl WordEmitter {
 }
 
 struct WordCapture {
+    preview: Option<std::sync::mpsc::Sender<Preview>>,
     /// The heads to record, by layer.
     taps: Vec<(usize, Vec<usize>)>,
     /// `None` once a reader has failed: the others go on.
@@ -1619,13 +1634,32 @@ type WordRx = std::sync::mpsc::Receiver<WordTimestamp>;
 type GroupRx = std::sync::mpsc::Receiver<GroupEnd>;
 
 impl WordCapture {
+    fn advance<Q: BackendQ>(&mut self, flow: &Flow<Q>, frame: usize) {
+        let Some(tx) = &self.preview else { return };
+        let Flow::Own(state, _) = flow else { return };
+        let Some(Some(reader)) = self.readers.first_mut() else { return };
+        let [(layer, head)] = reader.heads.as_slice() else { return };
+        let layers = &state.flow_lm_state.transformer_state.layer_states;
+        let Some(crate::transformer::LayerAttentionState::FlowLm(state)) = layers.get(*layer)
+        else {
+            return;
+        };
+        if let Some(row) =
+            state.alignment.as_ref().and_then(|a| a.rows.get(frame)).and_then(|r| r.get(*head))
+        {
+            for word in reader.plan.preview(row, self.frames as f64 * self.frame_seconds) {
+                let _ = tx.send(word);
+            }
+        }
+    }
+
     /// The capture, the emitter for audio at `sample_rate`, the main reader's receiver, the
     /// probes' in order, and the receiver of the groups' ends.
     fn new(
         timestamps: Timestamps,
         sample_rate: u32,
     ) -> (Self, WordEmitter, Option<WordRx>, Vec<WordRx>, GroupRx) {
-        let Timestamps { plan, main, probes } = timestamps;
+        let Timestamps { plan, main, probes, .. } = timestamps;
         let mut taps = std::collections::BTreeMap::<usize, Vec<usize>>::new();
         for head in main.iter().chain(&probes).flat_map(|(heads, _)| heads) {
             let heads = taps.entry(head.layer).or_default();
@@ -1647,6 +1681,7 @@ impl WordCapture {
         let main_rx = main.as_ref().map(&mut reader);
         let probe_rx = probes.iter().map(&mut reader).collect();
         let capture = Self {
+            preview: None,
             taps: taps.into_iter().collect(),
             readers,
             frame_seconds: plan.frame_seconds,
@@ -1782,6 +1817,9 @@ fn run_backbone<Q: BackendQ>(
             let is_eos = frame_eos.resolve(model)?;
             // A closed channel means the consumer went away; stop quietly and
             // let the decoder thread report any error of its own.
+            if let Some(c) = capture.as_mut() {
+                c.advance(&flow, emitted);
+            }
             if latent_tx.send(Frame::Latent(model.latent_for_mimi(&next)?)).is_err() {
                 return Ok(());
             }
@@ -1866,6 +1904,9 @@ fn run_inline<Q: BackendQ>(
                 }
             }
 
+            if let Some(c) = capture.as_mut() {
+                c.advance(&flow, step);
+            }
             let audio = audio_res?;
             prev = Some(next);
 
@@ -1912,6 +1953,7 @@ fn run_inline<Q: BackendQ>(
 /// lets it resume. Iteration and cleanup block, including waiting for the current
 /// model operation on cancellation or error. Use a blocking thread in async code.
 pub struct SpeechStream {
+    preview_rx: Option<std::sync::mpsc::Receiver<Preview>>,
     word_rx: Option<std::sync::mpsc::Receiver<WordTimestamp>>,
     probe_rx: Vec<std::sync::mpsc::Receiver<WordTimestamp>>,
     group_rx: Option<GroupRx>,
@@ -1928,7 +1970,14 @@ pub struct SpeechStream {
     workers: Option<Vec<std::thread::JoinHandle<()>>>,
 }
 
+type Preview = (std::ops::Range<usize>, WordTimestamp);
 impl SpeechStream {
+    /// Raw provisional intervals may lead decoded audio. Wait for their end
+    /// sample before snapping to the speech envelope and delivering them.
+    pub fn take_provisional_words(&self) -> Vec<Preview> {
+        self.preview_rx.as_ref().map(|r| r.try_iter().collect()).unwrap_or_default()
+    }
+
     /// Drain completed original-text word intervals in seconds. Call once more
     /// after consuming the PCM stream. Chunks without EOS produce no intervals.
     pub fn take_word_timestamps(&self) -> Vec<WordTimestamp> {
@@ -3064,6 +3113,7 @@ mod tests {
         });
         full_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let stream = SpeechStream {
+            preview_rx: None,
             word_rx: None,
             probe_rx: Vec::new(),
             group_rx: None,
@@ -3094,6 +3144,7 @@ mod tests {
         });
         let other = std::thread::spawn(|| {});
         let mut stream = SpeechStream {
+            preview_rx: None,
             word_rx: None,
             probe_rx: Vec::new(),
             group_rx: None,
