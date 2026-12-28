@@ -8,6 +8,9 @@ macro_rules! benchmark {
         let dir = std::env::var_os($var).unwrap();
         let mut engine = <$engine>::open(Path::new(&dir), PTTS_UNIT_CPU, "en").unwrap();
         engine.set_voice("Teddy").unwrap();
+        // Repeat the passage to exercise preview costs late in a long request.
+        let repeats = std::env::var("PTTS_TEST_REPEATS").map_or(1, |n| n.parse::<usize>().unwrap());
+        let text = vec![TEXT; repeats].join("\n\n");
         let mut baseline = None;
         for enabled in [false, true] {
             engine.set_seed(42);
@@ -20,12 +23,12 @@ macro_rules! benchmark {
                 let heard = samples.get() as f64 / 24000.;
                 assert!(a >= last && a < b && x <= y && y <= heard + 1e-9);
                 last = b;
-                early.push((&TEXT[a..b], x, y, heard));
+                early.push((&text[a..b], x, y, heard));
             };
             let start = std::time::Instant::now();
             engine
                 .speak_progressive(
-                    TEXT,
+                    &text,
                     &mut |pcm| {
                         samples.set(samples.get() + pcm.len());
                         true

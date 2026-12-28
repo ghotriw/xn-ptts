@@ -106,7 +106,7 @@ even if there are no final words. Clear outstanding estimates on cancellation or
 
 In Rust, enable both `word_timestamps` and `provisional_words`. The lower-level
 `take_provisional_words()` drain returns shifted estimates directly from the model.
-Buffer them until their audio is available and apply `SpeechEnvelope::snap` as
+Buffer them until their audio is available and apply `SpeechEnvelope::snap_preview` as
 in `ptts-ffi/src/cpu.rs`.
 
 To measure timing accuracy and throughput with English models containing Teddy,

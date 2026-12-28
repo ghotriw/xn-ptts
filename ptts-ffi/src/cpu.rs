@@ -268,7 +268,7 @@ impl Engine {
                         if span.start < group_start {
                             continue;
                         }
-                        env.snap(std::slice::from_mut(&mut w));
+                        env.snap_preview(&mut w);
                         if w.end <= samples as f64 / rate {
                             cb(span.start, span.end, w.start, w.end);
                         }
