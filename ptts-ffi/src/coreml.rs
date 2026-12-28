@@ -341,7 +341,7 @@ impl Engine {
                             for (span, mut w) in
                                 p.preview(row, sample_offset as f64 / SAMPLE_RATE as f64)
                             {
-                                envelope.snap(std::slice::from_mut(&mut w));
+                                envelope.snap_preview(&mut w);
                                 if w.end <= delivered as f64 / SAMPLE_RATE as f64 {
                                     cb(span.start, span.end, w.start, w.end);
                                 }

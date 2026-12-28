@@ -438,15 +438,14 @@ impl SpeechEnvelope {
     /// The level a window must reach to be sound: the absolute floor, the background noise
     /// (the 10th percentile of what has been heard) plus a margin, and the loudest window less
     /// the range, whichever is highest. Early in a stream the floor decides.
-    fn threshold(&self) -> f32 {
-        if self.db.is_empty() {
+    fn threshold(levels: &[f32]) -> f32 {
+        if levels.is_empty() {
             return Self::FLOOR_DB;
         }
-        // Selected rather than sorted: this runs for every chunk, over everything heard.
-        let mut db = self.db.clone();
+        let mut db = levels.to_vec();
         let tenth = db.len() / 10;
         let (_, &mut noise, _) = db.select_nth_unstable_by(tenth, f32::total_cmp);
-        let loudest = self.db.iter().copied().fold(f32::MIN, f32::max);
+        let loudest = levels.iter().copied().fold(f32::MIN, f32::max);
         // With less than a tenth of the audio silent, that percentile is speech; the noise
         // term never reaches within NOISE_CAP_DB of the loudest window, so speech stays sound.
         let noise = (noise + Self::NOISE_MARGIN_DB).min(loudest - Self::NOISE_CAP_DB);
@@ -456,18 +455,31 @@ impl SpeechEnvelope {
     /// Put word boundaries that lie in a pause onto the edges of the sound around it, by the
     /// rules listed on [`SpeechEnvelope`].
     pub fn snap(&self, words: &mut [WordTimestamp]) {
-        let threshold = self.threshold();
-        let loud: Vec<bool> = self.db.iter().map(|&d| d >= threshold).collect();
+        self.snap_from(words, 0);
+    }
+
+    /// Snap one recent estimate using at most eight seconds of delivered audio.
+    /// Keep absolute window indices so the left edge is never mistaken for
+    /// the start of the utterance. Final timestamps still use the full history.
+    pub fn snap_preview(&self, word: &mut WordTimestamp) {
+        let windows = (8.0 / self.hop_seconds()).ceil() as usize;
+        let first = self.db.len().saturating_sub(windows);
+        self.snap_from(std::slice::from_mut(word), first);
+    }
+
+    fn snap_from(&self, words: &mut [WordTimestamp], first_window: usize) {
+        let threshold = Self::threshold(&self.db[first_window..]);
+        let loud = |i: usize| self.db[i] >= threshold;
         let hop = self.hop_seconds();
         let min_pause = (Self::MIN_PAUSE / hop).ceil() as usize;
         // The silent run around window `i`, as `first..end`, if `i` is silent and it is long
         // enough to be a pause.
         let pause = |i: usize| -> Option<std::ops::Range<usize>> {
-            if loud.get(i).copied().unwrap_or(true) {
+            if i < first_window || i >= self.db.len() || loud(i) {
                 return None;
             }
-            let first = (0..i).rev().find(|&j| loud[j]).map_or(0, |j| j + 1);
-            let end = (i..loud.len()).find(|&j| loud[j]).unwrap_or(loud.len());
+            let first = (first_window..i).rev().find(|&j| loud(j)).map_or(first_window, |j| j + 1);
+            let end = (i..self.db.len()).find(|&j| loud(j)).unwrap_or(self.db.len());
             // Silence from the start of the stream is a pause however short: no word came
             // before it, so it cannot be the closure inside one.
             (first == 0 || end - first >= min_pause).then_some(first..end)
@@ -483,7 +495,7 @@ impl SpeechEnvelope {
             // interval by their letters; otherwise the word keeps its length.
             if let Some(run) = pause(i)
                 && run.end as f64 * hop >= end - eps
-                && run.end < loud.len()
+                && run.end < self.db.len()
             {
                 let onset = run.end as f64 * hop;
                 let follows = next_start.filter(|&s| (s - onset).abs() <= Self::REACH);
@@ -516,14 +528,14 @@ impl SpeechEnvelope {
                 continue;
             }
             if let Some(run) = pause(i)
-                && run.end < loud.len()
+                && run.end < self.db.len()
                 && (run.end as f64 * hop) < end
             {
                 words[n].start = run.end as f64 * hop;
             }
             let k = ((end / hop).ceil() as usize).saturating_sub(1);
             if let Some(run) = pause(k)
-                && run.start > 0
+                && run.start > first_window
             {
                 let last = (run.start as f64 * hop + Self::HANGOVER).min(end);
                 if last > words[n].start {
@@ -1135,6 +1147,30 @@ mod mapping_tests {
 
     fn word(start: f64, end: f64) -> WordTimestamp {
         WordTimestamp { word: "w".into(), start, end }
+    }
+
+    #[test]
+    fn preview_uses_recent_levels_and_absolute_pause_edges_after_a_long_chapter() {
+        let mut env = SpeechEnvelope::new(24000);
+        // Thirty loud minutes would drown out the quieter passage in a global threshold.
+        env.db.resize(30 * 60 * 200, -3.0);
+        env.db.extend(std::iter::repeat_n(-42.0, 1500));
+        env.db.extend(std::iter::repeat_n(-80.0, 50));
+        env.db.extend(std::iter::repeat_n(-42.0, 50));
+        let mut estimate = word(1807.6, 1807.95);
+        let mut final_word = estimate.clone();
+        env.snap_preview(&mut estimate);
+        assert_eq!(estimate, word(1807.75, 1807.95));
+        env.snap(std::slice::from_mut(&mut final_word));
+        assert_eq!(final_word, word(1807.6, 1807.95));
+    }
+
+    #[test]
+    fn preview_window_does_not_create_leading_silence() {
+        let env = envelope(&[(1.0, -15.0), (0.05, -90.0), (7.95, -15.0)]);
+        let mut estimate = word(1.01, 1.4);
+        env.snap_preview(&mut estimate);
+        assert_eq!(estimate, word(1.01, 1.4));
     }
 
     #[test]
