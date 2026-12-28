@@ -86,6 +86,9 @@ pub struct TTSConfig {
     pub voices: Vec<VoiceConfig>,
     #[serde(default)]
     pub languages: Vec<String>,
+    /// The attention head word timestamps read, and their shift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alignment: Option<crate::alignment::AlignmentConfig>,
     #[serde(default)]
     pub embeddings_ext: Option<Vec<String>>,
     #[serde(default)]
@@ -681,6 +684,18 @@ pub fn split_into_best_sentences(
     max_tokens: Option<usize>,
 ) -> Result<Vec<String>> {
     let max_tokens = max_tokens.unwrap_or(MAX_TOKENS_PER_CHUNK);
+    let (prepared, groups) = sentence_groups(tokenizer, text, max_tokens)?;
+    Ok(groups.into_iter().map(|range| prepared[range].to_owned()).collect())
+}
+
+pub(crate) type SentenceGroup = std::ops::Range<usize>;
+
+/// The same chunks as `split_into_best_sentences`, retaining byte ranges for word timestamps.
+pub(crate) fn sentence_groups(
+    tokenizer: &dyn crate::Tokenizer,
+    text: &str,
+    max_tokens: usize,
+) -> Result<(String, Vec<SentenceGroup>)> {
     let (prepared, _) = prepare_text_prompt(text);
     // Each chunk as its start and end in `prepared`.
     let mut chunks: Vec<(usize, usize)> = Vec::new();
@@ -700,7 +715,7 @@ pub fn split_into_best_sentences(
             }
         }
     }
-    Ok(chunks.into_iter().map(|(start, end)| prepared[start..end].to_string()).collect())
+    Ok((prepared, chunks.into_iter().map(|(start, end)| start..end).collect()))
 }
 
 /// Abbreviations whose point never ends a sentence: titles before a name ("Dr. Miller"), and

@@ -74,6 +74,55 @@ The same options let you set `temperature`, `seed`, and `max_tokens_per_chunk`. 
 
 Long text is grouped at sentence boundaries, usually aiming for 50 text tokens per chunk. A sentence may exceed that target. Sentences over 200 tokens are split at a sentence or clause mark when possible, otherwise at a word boundary. A single word over 200 tokens, such as a long hash or digit run, is cut between its characters. Each piece starts from the selected voice prompt.
 
+## Word timestamps
+
+Use the one-shot streaming API to collect estimated intervals in seconds:
+
+```rust,no_run
+use ptts::synth::SpeechOptions;
+
+let opts = SpeechOptions { word_timestamps: true, ..Default::default() };
+let mut stream = tts.stream_with("Hello world.", &opts)?;
+let mut pcm = Vec::new();
+for block in &mut stream {
+    pcm.extend(block?);
+}
+let words = stream.take_word_timestamps();
+```
+
+The drain returns completed intervals in audio order. If you drain during playback, drain again after the last audio block. A normalized phrase can share one original-text interval. Chunks that exhaust their frame budget without EOS have no timestamps. Custom tokenizers must implement `Tokenizer::alignment_pieces`.
+
+### Which attention head
+
+Timestamps come from one flow-LM attention head, which differs between checkpoints, and a shift in seconds added to every word, since a head's attention runs ahead of the audio by a steady amount. A checkpoint names them in its `config.json`:
+
+```json
+"alignment": {"layer": 4, "head": 4, "shift_s": 0.21}
+```
+
+`layer` and `head` count from zero; `shift_s` is added to every start and end before boundaries that fall in a pause are moved onto the audio around it. For the published checkpoints, whose configs do not carry it yet, the values below are used when the model is loaded from the Hub. A local copy of one of them needs the line added to its `config.json` (or `--alignment-head` and `--alignment-shift`):
+
+| Checkpoint | `alignment` |
+|---|---|
+| `gradium/phonon-31m-en` | `{"layer": 3, "head": 0, "shift_s": 0.235}` |
+| `gradium/phonon-40m-en` | `{"layer": 6, "head": 0, "shift_s": 0.225}` |
+| `gradium/phonon-40m-fr` | `{"layer": 4, "head": 4, "shift_s": 0.235}` |
+| `gradium/phonon-40m-de` | `{"layer": 5, "head": 5, "shift_s": 0.205}` |
+| `gradium/phonon-40m-es` | `{"layer": 4, "head": 6, "shift_s": 0.26}` |
+| `gradium/phonon-40m-pt` | `{"layer": 4, "head": 2, "shift_s": 0.305}` |
+| `gradium/phonon-40m-it` | `{"layer": 1, "head": 3, "shift_s": 0.115}` |
+| `gradium/phonon-40m-nl` | `{"layer": 1, "head": 3, "shift_s": 0.04}` |
+| `gradium/phonon-40m-sv` | `{"layer": 1, "head": 3, "shift_s": 0.04}` |
+| `gradium/phonon-40m-no` | `{"layer": 1, "head": 3, "shift_s": 0.05}` |
+| `gradium/phonon-40m-ar` | `{"layer": 1, "head": 3, "shift_s": 0.08}` |
+| `gradium/phonon-40m-fi` | `{"layer": 3, "head": 1, "shift_s": 0.41}` |
+| `gradium/phonon-40m-pl` | `{"layer": 3, "head": 1, "shift_s": 0.39}` |
+| `gradium/phonon-40m-hi` | `{"layer": 3, "head": 6, "shift_s": 0.225}` |
+| `gradium/phonon-40m-ko` | `{"layer": 7, "head": 1, "shift_s": 0.195}` |
+| `gradium/phonon-40m-multilingual` | `{"layer": 4, "head": 4, "shift_s": 0.21}` |
+
+Phonon 40m Japanese has none yet. Japanese is written without spaces, so there, even with a head named, an interval covers a whole run of text up to the next space, often several sentences. Against forced alignment (MMS) the start of a word is off by 30 to 70 ms at the median and about 100 to 150 ms at the 90th percentile, on read text and on text with pauses alike; Finnish and Polish do worse, and words repeated back to back ("run, run, run") can land half a second early. `scripts/calibrate-alignment.py` and the `calibrate_alignment` example measure a new checkpoint the same way. On CUDA, a generation with timestamps runs without CUDA graphs, since a recorded step cannot read the attention, so each frame takes longer. A model with no known alignment head (no `alignment` in its `config.json` and not a published checkpoint) fails the request unless `SpeechOptions::alignment_head` names one; text that cannot be mapped back to its words is still spoken, without timestamps, and a warning is logged.
+
 ## Repeated requests
 
 For repeated requests in one voice, `tts.session_default(&options)?` keeps a primed session with a budget calculated from the selected voice and configured chunk target. Use `tts.session(&options, max_seq_len)?` to set the KV budget yourself. Longer sentences are split to fit that session's budget.

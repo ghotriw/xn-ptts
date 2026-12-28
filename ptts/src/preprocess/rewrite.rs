@@ -362,18 +362,24 @@ pub(super) fn rewrite_text(
     lang: Lang,
     rules: Rules,
     unclaimed: impl Fn(&str) -> String,
+    mut emit: impl FnMut(std::ops::Range<usize>, &str),
 ) -> String {
     // A text that is one Arabic letter is the letter's name, as a screen reader spells a word.
     if lang == Lang::Ar
         && rules.has("letters")
         && let Some(name) = letters::arabic_alone(text)
     {
+        emit(0..1, &name);
         return name;
     }
     let words: Vec<&str> = text.split(' ').collect();
     let mut out: Vec<String> = Vec::with_capacity(words.len());
     let mut i = 0;
     while i < words.len() {
+        let mut push = |out: &mut Vec<String>, read: String, used: usize| {
+            emit(i..i + used, &read);
+            out.push(read);
+        };
         let prev = out.last().map(String::as_str);
         // A length unit with its power written as a digit after a number, "3136 mm2", "9174 mi2":
         // an area or a volume, as the superscript is in the character pass.
@@ -389,7 +395,7 @@ pub(super) fn rewrite_text(
                 && body.len() >= 2
                 && let Some(area) = lang.area_unit(&body[..split], &body[split..])
             {
-                out.push(format!("{area}{end}"));
+                push(&mut out, format!("{area}{end}"), 1);
                 i += 1;
                 continue;
             }
@@ -397,7 +403,7 @@ pub(super) fn rewrite_text(
         if rules.has("abbreviations")
             && let Some(read) = abbreviations::so_called(prev, words[i], lang)
         {
-            out.push(read);
+            push(&mut out, read, 1);
             i += 1;
             continue;
         }
@@ -405,7 +411,7 @@ pub(super) fn rewrite_text(
             && rules.has("numbers")
             && let Some(read) = numbers::french_decade(prev, words[i])
         {
-            out.push(read);
+            push(&mut out, read, 1);
             i += 1;
             continue;
         }
@@ -415,24 +421,30 @@ pub(super) fn rewrite_text(
                 numbers::french_minutes(i.checked_sub(2).map(|j| words[j]), prev, words[i])
         {
             match minutes {
-                Some(minutes) => out.push(format!("{minutes}{end}")),
+                Some(minutes) => {
+                    push(&mut out, format!("{minutes}{end}"), 1);
+                    i += 1;
+                }
                 // The full hour: only the punctuation is left, after the "h".
-                None => out.last_mut().into_iter().for_each(|h| h.push_str(end)),
+                None => {
+                    out.last_mut().into_iter().for_each(|h| h.push_str(end));
+                    i += 1;
+                }
             }
-            i += 1;
+
             continue;
         }
         if lang == Lang::En
             && rules.has("numbers")
             && let Some(read) = numbers::after(prev, words[i])
         {
-            out.push(read);
+            push(&mut out, read, 1);
             i += 1;
             continue;
         }
         // A number after a number sign is a code, read as written: "nr. 4471", "No. 12".
         if numbered(prev, lang) && split_suffix(words[i]).0.bytes().all(|b| b.is_ascii_digit()) {
-            out.push(unclaimed(words[i]));
+            push(&mut out, unclaimed(words[i]), 1);
             i += 1;
             continue;
         }
@@ -440,7 +452,7 @@ pub(super) fn rewrite_text(
         // the later years do everywhere: the numbers rule would read it as a quantity, "tusen
         // 895", which the model loses its way in.
         if lang == Lang::No && rules.has("numbers") && old_year(prev, words[i]) {
-            out.push(unclaimed(words[i]));
+            push(&mut out, unclaimed(words[i]), 1);
             i += 1;
             continue;
         }
@@ -499,20 +511,24 @@ pub(super) fn rewrite_text(
                     .flatten()
             });
         if let Some((rewritten, used)) = span {
-            out.push(rewritten);
+            push(&mut out, rewritten, used);
             i += used;
             continue;
         }
         // A Korean event named by its date, "3.1운동", "5.18 민주화운동", is no decimal.
         if lang == Lang::Ko && rules.has("numbers") && korean_event(words[i], words.get(i + 1)) {
-            out.push(unclaimed(words[i]));
+            push(&mut out, unclaimed(words[i]), 1);
             i += 1;
             continue;
         }
         // A Japanese or Korean word a rule rewrote inside may still carry symbols to spell.
         let spelled =
             |w: String| if matches!(lang, Lang::Ja | Lang::Ko) { unclaimed(&w) } else { w };
-        out.push(rewrite_word(words[i], lang, rules).map_or_else(|| unclaimed(words[i]), spelled));
+        push(
+            &mut out,
+            rewrite_word(words[i], lang, rules).map_or_else(|| unclaimed(words[i]), spelled),
+            1,
+        );
         i += 1;
     }
     out.join(" ")
@@ -623,7 +639,7 @@ mod tests {
 
     #[test]
     fn korean_events_named_by_a_date_are_not_decimals() {
-        let ko = |t| rewrite_text(t, Lang::Ko, Rules::DEFAULT, |w: &str| w.to_string());
+        let ko = |t| rewrite_text(t, Lang::Ko, Rules::DEFAULT, |w: &str| w.to_string(), |_, _| {});
         assert_eq!(ko("그는 3.1운동을 기념했다."), "그는 3.1운동을 기념했다.");
         assert_eq!(ko("5.18 민주화운동"), "5.18 민주화운동");
         assert_eq!(ko("6.25 전쟁"), "6.25 전쟁");
@@ -644,14 +660,14 @@ mod tests {
 
     #[test]
     fn norwegian_years_before_1900_stay_after_a_dating_word() {
-        let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string());
+        let no = |t| rewrite_text(t, Lang::No, Rules::DEFAULT, |w: &str| w.to_string(), |_, _| {});
         assert_eq!(no("i 1895, signerte"), "i 1895, signerte");
         assert_eq!(no("Året 1066 og høsten 1814."), "Året 1066 og høsten 1814.");
         // A count stays a count, a later year was already left, a Swedish year is not touched.
         assert_eq!(no("1895 menn"), "tusen 895 menn");
         assert_eq!(no("i 2009"), "i 2009");
         assert_eq!(
-            rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string()),
+            rewrite_text("i 1895", Lang::Sv, Rules::DEFAULT, |w| w.to_string(), |_, _| {}),
             "i tusen 895"
         );
     }

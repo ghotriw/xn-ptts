@@ -75,6 +75,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+pub mod alignment;
 #[cfg(feature = "resample")]
 pub mod audio;
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,6 +125,10 @@ pub mod wav;
 pub use error::{Error, Result};
 
 pub trait Tokenizer {
+    /// One piece per token, with a leading ▁ on each word start.
+    fn alignment_pieces(&self, _prompt: &str, _ids: &[u32]) -> Result<Vec<String>> {
+        Err(Error::unsupported("this tokenizer does not expose word boundaries"))
+    }
     fn encode(&self, text: &str) -> xn::Result<Vec<u32>>;
     fn decode(&self, tokens: &[u32]) -> xn::Result<String>;
 }
